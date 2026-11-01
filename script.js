@@ -102,7 +102,10 @@ function formatAttTime(ts) {
 
 function getStatusClass(item) {
   const status = item.status || 'unknown';
-  if (status === 'pickup') return item.sold ? 'sold' : 'pickup';
+  if (status === 'pickup') {
+    if (item.returned) return 'returned';
+    return item.sold ? 'sold' : 'pickup';
+  }
   if (status === 'rejected') return 'rejected';
   if (status === 'on_hold') return 'on_hold';
   return 'reschedule';
@@ -111,7 +114,10 @@ function getStatusClass(item) {
 function getStatusDisplay(item) {
   const status = item.status || 'unknown';
 
-  if (status === 'pickup') return item.sold ? 'Sold' : 'Pickup';
+  if (status === 'pickup') {
+    if (item.returned) return 'Returned';
+    return item.sold ? 'Sold' : 'Pickup';
+  }
   if (status === 'rejected') return 'Rejected';
 
   if (status === 'on_hold') {
@@ -215,23 +221,145 @@ async function getData(node, force = false) {
 // commission than the bracket rule computes today).
 function getSoldValuation(item, overhead) {
   const purchase = Number(item.value) || 0;
-  const commission = item.commission !== undefined
-    ? Number(item.commission) || 0
-    : calculateCommission(purchase);
-
+  const outsidePickup = isOutsidePickupItem(item);
+  const commission = getItemCommission(item, purchase);
   const grossProfit = (Number(item.salePrice) || 0) - purchase - commission;
 
-  // Keep the profit booked on the day of the sale; only recompute when the
-  // record predates snapshotting.
-  const hasStoredFinal = item.finalNetProfit !== undefined && item.finalNetProfit !== null;
-  const finalNetProfit = hasStoredFinal ? Number(item.finalNetProfit) : (grossProfit - overhead);
+  // Outside-pickup legacy snapshots included a commission deduction. Remove
+  // only that deduction while preserving the overhead already charged.
+  const hasStoredFinal = !outsidePickup && item.finalNetProfit !== undefined && item.finalNetProfit !== null;
+  const previousGross = Number(item.grossProfit);
+  const previousFinal = Number(item.finalNetProfit);
+  const storedOverhead = Number.isFinite(previousGross) && Number.isFinite(previousFinal)
+    ? previousGross - previousFinal
+    : overhead;
+  const finalNetProfit = hasStoredFinal ? Number(item.finalNetProfit) : (grossProfit - (outsidePickup ? storedOverhead : overhead));
 
   return {
     commission,
     grossProfit,
     finalNetProfit,
-    effectiveOverhead: hasStoredFinal ? (grossProfit - finalNetProfit) : overhead
+    effectiveOverhead: hasStoredFinal ? (grossProfit - finalNetProfit) : (outsidePickup ? storedOverhead : overhead)
   };
+}
+
+// ================================================================
+// HISTORY BACKFILL — for records created before history tracking
+// ----------------------------------------------------------------
+// saleHistory / returnHistory are append-only. Records written before
+// they existed get a synthesized, read-only entry so the detail modal
+// can show the full cycle without mutating old records.
+// ================================================================
+function buildDisplaySaleHistory(item) {
+  if (Array.isArray(item.saleHistory) && item.saleHistory.length > 0) {
+    if (!isOutsidePickupItem(item)) return item.saleHistory.slice();
+    const purchase = Number(item.value) || 0;
+    return item.saleHistory.map(entry => {
+      const salePrice = Number(entry.salePrice) || 0;
+      const grossProfit = salePrice - purchase;
+      const oldGross = Number(entry.grossProfit);
+      const oldFinal = Number(entry.finalNetProfit);
+      const overhead = Number.isFinite(oldGross) && Number.isFinite(oldFinal) ? oldGross - oldFinal : null;
+      return { ...entry, commission: 0, grossProfit,
+        ...(overhead !== null ? { finalNetProfit: grossProfit - overhead } : {}) };
+    });
+  }
+
+  const value = Number(item.value) || 0;
+  const commission = getItemCommission(item, value);
+
+  // Currently sold → the live sale fields describe the active sale
+  if (item.sold === true && Number(item.salePrice)) {
+    const salePrice = Number(item.salePrice) || 0;
+    return [{
+      saleId: 'legacy_sale_' + (item.saleTimestamp || item.timestamp || 0),
+      salePrice,
+      commission,
+      grossProfit: item.grossProfit !== undefined
+        ? (Number(item.grossProfit) || 0)
+        : (salePrice - value - commission),
+      finalNetProfit: item.finalNetProfit !== undefined && item.finalNetProfit !== null
+        ? Number(item.finalNetProfit)
+        : null,
+      buyerName: item.buyerName || '',
+      buyerContact: item.buyerContact || '',
+      saleDate: item.saleDate || '',
+      saleTimestamp: item.saleTimestamp || '',
+      soldVia: item.soldVia || 'admin',
+      status: 'active',
+      returnedVia: null,
+      revertedAt: null,
+      createdAt: item.saleTimestamp ? new Date(item.saleTimestamp).getTime() : (item.timestamp || 0),
+      isLegacyBackfill: true
+    }];
+  }
+
+  // Returned phone → the last-sale snapshot written when the return happened
+  if (item.returned === true && Number(item.lastSalePrice)) {
+    const salePrice = Number(item.lastSalePrice) || 0;
+    return [{
+      saleId: 'legacy_sale_' + (item.lastSaleTimestamp || item.timestamp || 0),
+      salePrice,
+      commission,
+      grossProfit: salePrice - value - commission,
+      finalNetProfit: null,
+      buyerName: item.lastBuyerName || '',
+      buyerContact: '',
+      saleDate: item.lastSaleDate || '',
+      saleTimestamp: item.lastSaleTimestamp || '',
+      soldVia: 'admin',
+      status: 'returned',
+      returnedVia: item.returnId || null,
+      revertedAt: null,
+      createdAt: item.lastSaleTimestamp ? new Date(item.lastSaleTimestamp).getTime() : (item.timestamp || 0),
+      isLegacyBackfill: true
+    }];
+  }
+
+  return [];
+}
+
+function buildDisplayReturnHistory(item, allReturns) {
+  if (Array.isArray(item.returnHistory) && item.returnHistory.length > 0) {
+    return item.returnHistory.slice();
+  }
+
+  const arr = [];
+  Object.values(allReturns || {}).forEach(r => {
+    if (!r) return;
+
+    const pid = item.id || item.orderId;
+    if (r.originalPickupId !== pid) return;
+
+    const commission = isOutsidePickupItem(item) ? 0 : ((r.originalCommission !== undefined && r.originalCommission !== null)
+      ? (Number(r.originalCommission) || 0)
+      : getItemCommission(item, Number(item.value) || 0));
+
+    arr.push({
+      returnId: r.returnId || r.id,
+      returnType: r.returnType,
+      returnAmount: Number(r.returnAmount) || 0,
+      returnDate: r.returnDate || '',
+      salePriceAtReturn: Number(r.originalSalePrice) || 0,
+      commissionAtReturn: commission,
+      grossProfitAtReturn: r.originalGrossProfit !== undefined && r.originalGrossProfit !== null
+        ? Number(r.originalGrossProfit)
+        : null,
+      finalNetProfitAtReturn: r.originalFinalNetProfit !== undefined && r.originalFinalNetProfit !== null
+        ? Number(r.originalFinalNetProfit)
+        : null,
+      originalBuyerName: r.originalBuyerName || '',
+      exchangeOrderId: r.exchangeOrderId || null,
+      exchangeModel: r.exchangeModel || null,
+      exchangeImei: r.exchangeImei || null,
+      status: 'active',
+      revertedAt: null,
+      createdAt: r.createdAt || 0,
+      isLegacyBackfill: true
+    });
+  });
+
+  return arr.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 }
 
 // ================================================================
@@ -343,6 +471,16 @@ function calculateCommission(purchasePrice) {
   return 0;
 }
 
+// Resolve commission consistently. Outside pickups always have ₹0 commission,
+// including legacy Firebase records that still contain a previous commission.
+function getItemCommission(item, fallbackPrice) {
+  if (!item || isOutsidePickupItem(item)) return 0;
+  const stored = Number(item.commission);
+  if (item.commission !== undefined && item.commission !== null && Number.isFinite(stored)) return stored;
+  const price = fallbackPrice !== undefined ? fallbackPrice : item.value;
+  return calculateCommission(Number(price) || 0);
+}
+
 // ================================================================
 // INCENTIVE HELPERS — default + per-activity override
 // ----------------------------------------------------------------
@@ -357,6 +495,19 @@ function calculateCommission(purchasePrice) {
 // If the override is set, it wins for that order. Otherwise the agent's
 // default is used. This never modifies the agent's default.
 // ================================================================
+let knownOutsidePickupIds = new Set();
+
+function isOutsidePickupItem(item) {
+  if (!item || typeof item !== 'object') return false;
+  const recordId = String(item.id || item.orderId || item.pickupId || '');
+  if (recordId && knownOutsidePickupIds.has(recordId)) return true;
+  const trueValue = value => value === true || String(value).toLowerCase() === 'true';
+  if (trueValue(item.outsidePickup) || trueValue(item.isOutsidePickup) || trueValue(item.outside_pickup)) return true;
+  if (item.approvedFromOutsidePickupAt !== undefined && item.approvedFromOutsidePickupAt !== null) return true;
+  const source = String(item.source || item.pickupSource || item.pickupType || item.orderType || '').toLowerCase();
+  return ['outside', 'outside_pickup', 'outside_pickups'].includes(source);
+}
+
 function hasOverride(order, type) {
   if (!order) return false;
   const f = type === 'pickup' ? 'pickup_incentive_override' : 'reject_incentive_override';
@@ -365,6 +516,11 @@ function hasOverride(order, type) {
 }
 
 function getActivityIncentive(order, agentUser, type) {
+  // Outside pickups always pay ₹0 salesman / lifetime commission
+  if (isOutsidePickupItem(order)) {
+    return 0;
+  }
+
   const agentField = type === 'pickup' ? 'pickup_incentive' : 'reject_incentive';
   const agentDefault = agentUser ? (Number(agentUser[agentField]) || 0) : 0;
 
@@ -749,6 +905,7 @@ let salesList = [];
 let filteredInventory = [];
 let filteredSales = [];
 let inventoryTypeFilter = 'all';
+let salesTypeFilter = 'all';
 let sellOrderData = null;
 
 let agentsList = [];
@@ -840,6 +997,79 @@ function refreshCurrentPage(force = false) {
 // ================================================================
 // DASHBOARD
 // ================================================================
+let outsidePickupZeroingPromise = null;
+
+async function ensureOutsidePickupCommissionsZero(pickups) {
+  if (outsidePickupZeroingPromise) return outsidePickupZeroingPromise;
+  outsidePickupZeroingPromise = (async () => {
+    try {
+      const [outsideSnap, returnsSnap] = await Promise.all([
+        db.ref('outside_pickups').once('value'),
+        db.ref('returns').once('value')
+      ]);
+      const outsideIds = new Set(Object.keys(outsideSnap.val() || {}));
+      knownOutsidePickupIds = outsideIds;
+      const updates = {};
+      Object.entries(pickups || {}).forEach(([id, item]) => {
+        if (!item || typeof item !== 'object') return;
+        const isOutside = isOutsidePickupItem(item) || outsideIds.has(id) || outsideIds.has(String(item.orderId || ''));
+        if (!isOutside) return;
+        const patch = {};
+        if (item.outsidePickup !== true) patch.outsidePickup = true;
+        if (Number(item.commission) !== 0) patch.commission = 0;
+        if (item.sold === true) {
+          const purchase = Number(item.value) || 0;
+          const sale = Number(item.salePrice) || 0;
+          const gross = sale - purchase;
+          const oldGross = Number(item.grossProfit);
+          const oldFinal = Number(item.finalNetProfit);
+          const overhead = Number.isFinite(oldGross) && Number.isFinite(oldFinal)
+            ? oldGross - oldFinal
+            : (Number(overheadPerPhone) || 0);
+          patch.grossProfit = gross;
+          patch.profit = gross;
+          patch.finalNetProfit = gross - overhead;
+          if (Array.isArray(item.saleHistory)) {
+            patch.saleHistory = item.saleHistory.map(entry => {
+              const entrySale = Number(entry && entry.salePrice) || 0;
+              const entryGross = entrySale - purchase;
+              const prevGross = Number(entry && entry.grossProfit);
+              const prevFinal = Number(entry && entry.finalNetProfit);
+              const entryOverhead = Number.isFinite(prevGross) && Number.isFinite(prevFinal) ? prevGross - prevFinal : null;
+              return { ...entry, commission: 0, grossProfit: entryGross,
+                ...(entryOverhead !== null ? { finalNetProfit: entryGross - entryOverhead } : {}) };
+            });
+          }
+        }
+        Object.entries(patch).forEach(([field, value]) => { updates[`pickups/${id}/${field}`] = value; });
+      });
+      const outsideRecords = new Map(Object.entries(pickups || {}).filter(([id, item]) =>
+        item && (isOutsidePickupItem(item) || outsideIds.has(id) || outsideIds.has(String(item.orderId || '')))
+      ));
+      Object.entries(returnsSnap.val() || {}).forEach(([returnId, ret]) => {
+        if (!ret || !ret.originalPickupId) return;
+        const pickup = outsideRecords.get(String(ret.originalPickupId));
+        if (!pickup) return;
+        const purchase = Number(pickup.value) || 0;
+        const sale = Number(ret.originalSalePrice) || 0;
+        const oldGross = Number(ret.originalGrossProfit);
+        const oldFinal = Number(ret.originalFinalNetProfit);
+        const oldOverhead = Number.isFinite(oldGross) && Number.isFinite(oldFinal) ? oldGross - oldFinal : null;
+        updates[`returns/${returnId}/originalCommission`] = 0;
+        updates[`returns/${returnId}/originalGrossProfit`] = sale - purchase;
+        if (oldOverhead !== null) updates[`returns/${returnId}/originalFinalNetProfit`] = sale - purchase - oldOverhead;
+      });
+      if (Object.keys(updates).length) await db.ref().update(updates);
+    } catch (error) {
+      // The UI still resolves outside-pickup commission as zero; log a failed
+      // migration so rules/network issues are visible without blocking the app.
+      console.error('Outside pickup commission normalization failed:', error);
+      outsidePickupZeroingPromise = null;
+    }
+  })();
+  return outsidePickupZeroingPromise;
+}
+
 async function loadDashboard(force = false) {
   try {
     const [pickups, pending, users, deposits, attendance, returns] = await Promise.all([
@@ -850,6 +1080,7 @@ async function loadDashboard(force = false) {
       getData('attendance', force),
       getData('returns', force)
     ]);
+    await ensureOutsidePickupCommissionsZero(pickups);
 
     let total = 0;
     let pickupCount = 0;
@@ -866,10 +1097,10 @@ async function loadDashboard(force = false) {
       total++;
       if (item.status === 'on_hold') return;
 
-      const commission = item.commission !== undefined ? item.commission : calculateCommission(item.value || 0);
-      totalCommission += commission;
+      const commission = getItemCommission(item);
 
       if (item.status === 'pickup') {
+        totalCommission += commission;
         pickupCount++;
 
         if (item.sold) {
@@ -1438,6 +1669,33 @@ async function toggleRejectApproval(orderId, approve) {
 // ================================================================
 // INVENTORY
 // ================================================================
+// Inventory extras: "Only Returned" filter + sort modes (matching Cashify ecosystem)
+let inventoryReturnedOnly = false;
+let inventorySortMode = 'default';
+
+function toMs(v) {
+  if (typeof v === 'number') return v;
+  const n = Date.parse(v);
+  return isNaN(n) ? 0 : n;
+}
+
+function toggleInventoryReturnedOnly() {
+  inventoryReturnedOnly = !inventoryReturnedOnly;
+  const btn = $('invFilterReturnedBtn');
+  if (btn) btn.classList.toggle('active', inventoryReturnedOnly);
+  applyInventorySearch();
+}
+
+function setInventorySort(mode) {
+  inventorySortMode = mode || 'default';
+  applyInventorySearch();
+}
+
+function getDaysInStock(item) {
+  const t = toMs(item && item.timestamp);
+  return t ? Math.max(0, Math.floor((Date.now() - t) / 86400000)) : 0;
+}
+
 async function loadInventory(force = false) {
   try {
     const data = await getData('pickups', force);
@@ -1453,7 +1711,15 @@ async function loadInventory(force = false) {
         aadhaarImage: undefined
       }));
 
-    inventoryList.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+    inventoryList.sort((a, b) => {
+      // Returned phones sink to the very bottom — they're already sold once and
+      // need re-pricing before listing, so they stay out of the way of fresh stock
+      const aRet = a.returned === true ? 1 : 0;
+      const bRet = b.returned === true ? 1 : 0;
+      if (aRet !== bRet) return aRet - bRet;   // ← non-returned first, returned last
+      // Existing pickup-order logic untouched: newest pickup at top
+      return (b.timestamp || 0) - (a.timestamp || 0);
+    });
 
     applyInventorySearch();
     setupLiveSearch('inventorySearch', 'inventorySearchDropdown', inventoryList, ['orderId', 'phoneModel', 'imei', 'customerName', 'color']);
@@ -1472,6 +1738,10 @@ function applyInventorySearch() {
     return true;
   });
 
+  if (inventoryReturnedOnly) {
+    filtered = filtered.filter(item => item.returned === true);
+  }
+
   if (query && window.Fuse) {
     const fuse = new Fuse(filtered, {
       keys: ['orderId', 'phoneModel', 'imei', 'customerName', 'color'],
@@ -1481,6 +1751,17 @@ function applyInventorySearch() {
     });
     filtered = fuse.search(query).map(r => r.item);
   }
+
+  // Sorting (matching Cashify options)
+  const BIG = Number.MAX_SAFE_INTEGER;
+  const sorters = {
+    price_desc: (a, b) => (Number(b.value) || 0) - (Number(a.value) || 0),
+    price_asc:  (a, b) => (Number(a.value) || 0) - (Number(a.value) || 0),
+    comm_desc:  (a, b) => calculateCommission(b.value || 0) - calculateCommission(a.value || 0),
+    oldest:     (a, b) => (toMs(a.timestamp) || BIG) - (toMs(b.timestamp) || BIG),
+    newest:     (a, b) => (toMs(b.timestamp) || 0) - (toMs(a.timestamp) || 0)
+  };
+  if (sorters[inventorySortMode]) filtered = filtered.slice().sort(sorters[inventorySortMode]);
 
   filteredInventory = filtered;
   renderInventoryTable();
@@ -1498,6 +1779,12 @@ function setInventoryTypeFilter(filter) {
 
 function clearInventorySearch() {
   setVal('inventorySearch', '');
+  inventoryReturnedOnly = false;
+  inventorySortMode = 'default';
+  const retBtn = $('invFilterReturnedBtn');
+  if (retBtn) retBtn.classList.remove('active');
+  const sortSel = $('inventorySortSelect');
+  if (sortSel) sortSel.value = 'default';
   applyInventorySearch();
 }
 
@@ -1514,13 +1801,19 @@ function renderInventoryTable() {
   let html = '';
 
   filteredInventory.forEach((item, idx) => {
-    const commission = calculateCommission(item.value || 0);
+    const commission = getItemCommission(item);
 
     html += `
       <tr class="order-row border-b border-gray-50">
         <td class="py-3 px-4 text-gray-400 font-mono text-xs">${idx + 1}</td>
         <td class="py-3 px-4 font-mono font-bold text-gray-800 text-sm">${item.orderId || item.id}</td>
-        <td class="py-3 px-4 text-gray-600 text-sm">${item.phoneModel || '—'}</td>
+        <td class="py-3 px-4 text-gray-600 text-sm">
+          ${item.phoneModel || '—'}
+          ${item.returned === true
+            ? '<span class="badge-status returned" style="font-size:9px;margin-left:4px;">↩️ Returned</span>'
+            : ''}
+          <div class="text-[10px] text-gray-400 font-normal mt-0.5">${getDaysInStock(item)}d in stock${item.returned === true && item.lastSalePrice ? ' · last sold ' + formatINR(Number(item.lastSalePrice) || 0) : ''}</div>
+        </td>
         <td class="py-3 px-4 hidden md:table-cell font-mono text-xs text-gray-500">${item.imei || '—'}</td>
         <td class="py-3 px-4 font-bold text-gray-700">${formatINR(item.value || 0)}</td>
         <td class="py-3 px-4"><span class="commission-col">${formatINR(commission)}</span></td>
@@ -1541,7 +1834,6 @@ function refreshInventory() {
   loadInventory(true);
   showToast('🔄 Inventory refreshed', 'info');
 }
-
 // ================================================================
 // SALES
 // ================================================================
@@ -1553,6 +1845,7 @@ async function loadSales(force = false) {
       getData('attendance', force)
     ]);
 
+    await ensureOutsidePickupCommissionsZero(data);
     overheadPerPhone = await computeLiveOverheadPerPhone(force, { data, users, allAttendance });
 
     salesList = Object.entries(data)
@@ -1575,13 +1868,29 @@ async function loadSales(force = false) {
   }
 }
 
+function setSalesTypeFilter(filter) {
+  if (!['all', 'inventory', 'outside'].includes(filter)) return;
+  salesTypeFilter = filter;
+  document.querySelectorAll('[data-sales-type-filter]').forEach(button => {
+    button.classList.toggle('active', button.dataset.salesTypeFilter === salesTypeFilter);
+  });
+  applySalesFilters();
+}
+
 function applySalesFilters() {
   const query = getVal('salesSearch').trim();
   const dateFrom = getVal('salesDateFrom');
   const dateTo = getVal('salesDateTo');
 
-  let filtered = salesList;
+  // 1) Source filter: Outside Sold vs Inventory Sold Out
+  let filtered = salesList.filter(item => {
+    const isOutside = isOutsidePickupItem(item);
+    if (salesTypeFilter === 'outside') return isOutside;
+    if (salesTypeFilter === 'inventory') return !isOutside;
+    return true; // 'all'
+  });
 
+  // 2) Fuse Search
   if (query && window.Fuse) {
     const fuse = new Fuse(filtered, {
       keys: ['orderId', 'phoneModel', 'buyerName', 'agent', 'color'],
@@ -1592,6 +1901,7 @@ function applySalesFilters() {
     filtered = fuse.search(query).map(r => r.item);
   }
 
+  // 3) Date filtering
   if (dateFrom) filtered = filtered.filter(item => (item.saleDate || '') >= dateFrom);
   if (dateTo) filtered = filtered.filter(item => (item.saleDate || '') <= dateTo);
 
@@ -1604,6 +1914,10 @@ function clearSalesFilters() {
   setVal('salesSearch', '');
   setVal('salesDateFrom', '');
   setVal('salesDateTo', '');
+  salesTypeFilter = 'all';
+  document.querySelectorAll('[data-sales-type-filter]').forEach(button => {
+    button.classList.toggle('active', button.dataset.salesTypeFilter === 'all');
+  });
   applySalesFilters();
 }
 
@@ -1615,7 +1929,7 @@ function updateSalesSummary() {
 
   filteredSales.forEach(item => {
     const purchase = item.value || 0;
-    const c = item.commission !== undefined ? item.commission : calculateCommission(purchase);
+    const c = getItemCommission(item, purchase);
 
     revenue += (item.salePrice || 0) - c;
 
@@ -1648,7 +1962,7 @@ function renderSalesTable() {
 
   filteredSales.forEach((item, idx) => {
     const purchase = item.value || 0;
-    const commission = item.commission !== undefined ? item.commission : calculateCommission(purchase);
+    const commission = getItemCommission(item, purchase);
     const grossProfit = item.grossProfit !== undefined ? item.grossProfit : (item.salePrice - commission - purchase);
     const hasStoredFinal = item.finalNetProfit !== undefined && item.finalNetProfit !== null;
     const finalProfit = hasStoredFinal ? Number(item.finalNetProfit) : (grossProfit - overheadPerPhone);
@@ -1694,7 +2008,7 @@ function exportSalesCSV() {
 
   const rows = filteredSales.map(item => {
     const purchase = item.value || 0;
-    const c = item.commission !== undefined ? item.commission : calculateCommission(purchase);
+    const c = getItemCommission(item, purchase);
     const gp = item.grossProfit !== undefined ? item.grossProfit : (item.salePrice - c - purchase);
     const fp = item.finalNetProfit !== undefined ? item.finalNetProfit : (gp - overheadPerPhone);
 
@@ -1782,7 +2096,7 @@ function openSellModalWithOrder(order) {
 function updateSellProfitPreview() {
   const purchase = sellOrderData ? (sellOrderData.value || 0) : 0;
   const sale = parseFloat(getVal('sellSalePrice')) || 0;
-  const commission = calculateCommission(purchase);
+  const commission = getItemCommission(sellOrderData, purchase);
   const grossProfit = sale - purchase - commission;
   const finalProfit = grossProfit - overheadPerPhone;
 
@@ -1835,7 +2149,7 @@ async function confirmSell() {
   }
 
   const purchasePrice = sellOrderData.value || 0;
-  const commission = calculateCommission(purchasePrice);
+  const commission = getItemCommission(sellOrderData, purchasePrice);
   const grossProfit = salePrice - purchasePrice - commission;
   const finalProfit = grossProfit - overheadPerPhone;
 
@@ -1866,28 +2180,86 @@ async function confirmSell() {
   if (!confirm.isConfirmed) return;
 
   try {
-    await db.ref('pickups/' + sellOrderData.id).update({
-      sold: true,
-      salePrice,
-      commission,
-      grossProfit,
-      finalNetProfit: finalProfit,
-      buyerName,
-      buyerContact: buyerContact || '',
-      saleDate,
-      saleTimestamp: new Date().toISOString(),
-      // A re-sale clears any prior return/exchange state, otherwise the phone
-      // stays phantom-sold (sold:true + returned:true) and can never be returned again
-      returned: false,
-      returnId: null,
-      returnDate: null,
-      soldVia: null,
-      exchangeForReturnId: null,
-      exchangeForOrderId: null
+    const saleTimestamp = new Date().toISOString();
+    const saleId = 'sale_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+    let abortReason = '';
+    let effectiveFinalProfit = finalProfit;
+
+    // Transaction: the order must still exist and still be sellable. A plain
+    // update() here used to recreate a deleted order as a phantom sold record.
+    const tx = await db.ref('pickups/' + sellOrderData.id).transaction(current => {
+      if (!current) { abortReason = 'missing'; return; }
+      if (current.sold === true) { abortReason = 'sold'; return; }
+      if (current.status !== 'pickup') { abortReason = 'status'; return; }
+
+      const freshPurchase = Number(current.value) || 0;
+      const freshCommission = getItemCommission(current, freshPurchase);
+      const freshGross = salePrice - freshPurchase - freshCommission;
+      const freshFinal = freshGross - overheadPerPhone;
+      effectiveFinalProfit = freshFinal;
+
+      const prevHist = Array.isArray(current.saleHistory) ? current.saleHistory.slice() : [];
+      const saleHistory = prevHist.concat([{
+        saleId,
+        salePrice,
+        commission: freshCommission,
+        grossProfit: freshGross,
+        finalNetProfit: freshFinal,
+        buyerName,
+        buyerContact: buyerContact || '',
+        saleDate,
+        saleTimestamp,
+        soldVia: 'admin',
+        status: 'active',
+        returnedVia: null,
+        revertedAt: null,
+        createdAt: Date.now()
+      }]);
+
+      return {
+        ...current,
+        sold: true,
+        salePrice,
+        commission: freshCommission,
+        grossProfit: freshGross,
+        finalNetProfit: freshFinal,
+        buyerName,
+        buyerContact: buyerContact || '',
+        saleDate,
+        saleTimestamp,
+        salesBy: 'admin',
+        salesByName: 'Admin',
+        // A re-sale clears any prior return/exchange state, otherwise the phone
+        // stays phantom-sold (sold:true + returned:true) and can never be returned again
+        returned: false,
+        returnId: null,
+        returnDate: null,
+        soldVia: null,
+        exchangeForReturnId: null,
+        exchangeForOrderId: null,
+        saleHistory
+      };
     });
 
+    if (!tx.committed) {
+      if (abortReason === 'missing') {
+        showToast('This order no longer exists. Refresh the list.', 'error');
+      } else if (abortReason === 'sold') {
+        showToast('This order was already sold. Refresh the list.', 'error');
+      } else {
+        showToast('This order is not available for sale', 'error');
+      }
+      closeSellModal();
+      await Promise.allSettled([
+        loadInventory(true),
+        loadSales(true),
+        loadDashboard(true)
+      ]);
+      return;
+    }
+
     invalidate('pickups');
-    showToast(`✅ Sold! Final Net Profit: ${formatINR(finalProfit)}`, 'success');
+    showToast(`✅ Sold! Final Net Profit: ${formatINR(effectiveFinalProfit)}`, 'success');
 
     closeSellModal();
 
@@ -1953,7 +2325,16 @@ async function viewOrder(orderId) {
     }
 
     const purchase = item.value || 0;
-    const commission = item.commission !== undefined ? item.commission : calculateCommission(purchase);
+    const commission = getItemCommission(item, purchase);
+    if (item.sold && isOutsidePickupItem(item)) {
+      const oldGross = Number(item.grossProfit);
+      const oldFinal = Number(item.finalNetProfit);
+      const preservedOverhead = Number.isFinite(oldGross) && Number.isFinite(oldFinal)
+        ? oldGross - oldFinal : overheadPerPhone;
+      item.grossProfit = (Number(item.salePrice) || 0) - purchase;
+      item.profit = item.grossProfit;
+      item.finalNetProfit = item.grossProfit - preservedOverhead;
+    }
 
     if (item.sold && item.profit === undefined) {
       const netRevenue = (item.salePrice || 0) - commission;
@@ -1996,7 +2377,7 @@ async function viewOrder(orderId) {
   }
 }
 
-function renderDetailView(item) {
+async function renderDetailView(item) {
   try {
     const content = $('detailContent');
     if (!content) return;
@@ -2111,6 +2492,80 @@ function renderDetailView(item) {
         </div>
       </div>
     `;
+
+    // ── Sale & Return cycle history (append-only) ──────────────
+    try {
+      const allReturnsData = await getData('returns', false);
+      const saleHist = buildDisplaySaleHistory(item);
+      const returnHist = buildDisplayReturnHistory(item, allReturnsData);
+
+      if (saleHist.length > 0 || returnHist.length > 0) {
+        // Merge and sort chronologically (newest first)
+        const events = [
+          ...saleHist.map(s => ({
+            kind: 'sale',
+            ts: (s.saleTimestamp ? new Date(s.saleTimestamp).getTime() : 0) || (s.createdAt || 0),
+            data: s
+          })),
+          ...returnHist.map(r => ({ kind: 'return', ts: r.createdAt || 0, data: r }))
+        ].sort((a, b) => b.ts - a.ts);
+
+        let histRows = '';
+
+        events.forEach(ev => {
+          const d = ev.data;
+
+          if (ev.kind === 'sale') {
+            const badge = d.status === 'active'
+              ? '<span class="badge-status pickup" style="font-size:9px;">✅ Active Sale</span>'
+              : d.status === 'returned'
+                ? '<span class="badge-status returned" style="font-size:9px;">↩️ Returned</span>'
+                : '<span class="badge-status reschedule" style="font-size:9px;">↺ Reverted</span>';
+
+            histRows += `
+              <div class="p-2 rounded-lg border border-emerald-200 bg-emerald-50/50 mb-1.5">
+                <div class="flex justify-between items-center gap-2 mb-1">
+                  <span class="text-[10px] font-bold uppercase text-emerald-800">💰 Sale — ${esc(d.saleDate || '—')}</span>
+                  ${badge}
+                </div>
+                <div class="grid grid-cols-2 gap-1 text-[11px]">
+                  <span>Price: <strong>${formatINR(d.salePrice || 0)}</strong></span>
+                  <span>Commission: <strong class="text-amber-700">${formatINR(d.commission || 0)}</strong></span>
+                  <span class="col-span-2">Buyer: <strong>${esc(d.buyerName || '—')}</strong></span>
+                </div>
+              </div>`;
+          } else {
+            const isExchange = d.returnType === 'exchange';
+
+            histRows += `
+              <div class="p-2 rounded-lg border border-rose-200 bg-rose-50/50 mb-1.5">
+                <div class="flex justify-between items-center gap-2 mb-1">
+                  <span class="text-[10px] font-bold uppercase text-rose-800">↩️ Return — ${esc(d.returnDate || '—')}</span>
+                  ${d.status === 'active'
+                    ? (isExchange
+                        ? '<span class="badge-status exchange" style="font-size:9px;">📱 Exchange</span>'
+                        : '<span class="badge-status money" style="font-size:9px;">💵 Money</span>')
+                    : '<span class="badge-status reschedule" style="font-size:9px;">↺ Reverted</span>'}
+                </div>
+                <div class="grid grid-cols-2 gap-1 text-[11px]">
+                  ${isExchange
+                    ? `<span class="col-span-2">Exchange: <strong>${esc(d.exchangeModel || '—')}</strong> (${esc(d.exchangeImei || '')})</span>`
+                    : `<span class="col-span-2">Amount Returned: <strong class="text-rose-600">${formatINR(d.returnAmount || 0)}</strong></span>`}
+                  ${d.originalBuyerName ? `<span class="col-span-2 text-gray-500">From buyer: ${esc(d.originalBuyerName)}</span>` : ''}
+                </div>
+              </div>`;
+          }
+        });
+
+        html += `
+          <div class="mt-5 pt-4 border-t border-gray-100">
+            <p class="text-xs font-bold text-gray-500 uppercase tracking-wide mb-2">📜 Sale & Return Cycle History (${events.length} events)</p>
+            <div class="max-h-[280px] overflow-y-auto">${histRows}</div>
+          </div>`;
+      }
+    } catch (histErr) {
+      console.warn('History section skipped:', histErr);
+    }
 
     content.innerHTML = html;
     refreshIcons();
@@ -2231,6 +2686,53 @@ async function revertSale(orderId) {
   if (!confirm.isConfirmed) return;
 
   try {
+    const histSnap = await db.ref('pickups/' + targetId + '/saleHistory').once('value');
+    const prevHist = histSnap.val();
+    const saleHistory = Array.isArray(prevHist) ? prevHist.slice() : [];
+
+    // Legacy sale (no history yet): capture it as a reverted entry, otherwise
+    // it disappears when the live sale fields are nulled below
+    if (saleHistory.length === 0) {
+      const curSnap = await db.ref('pickups/' + targetId).once('value');
+      const cur = curSnap.val();
+
+      if (cur && cur.sold === true) {
+        const purchase = Number(cur.value) || 0;
+        const comm = getItemCommission(cur, purchase);
+        const legacySalePrice = Number(cur.salePrice) || 0;
+
+        saleHistory.push({
+          saleId: 'legacy_sale_' + (cur.saleTimestamp || cur.timestamp || Date.now()),
+          salePrice: legacySalePrice,
+          commission: comm,
+          grossProfit: cur.grossProfit !== undefined
+            ? (Number(cur.grossProfit) || 0)
+            : (legacySalePrice - purchase - comm),
+          finalNetProfit: cur.finalNetProfit !== undefined && cur.finalNetProfit !== null
+            ? Number(cur.finalNetProfit)
+            : null,
+          buyerName: cur.buyerName || '',
+          buyerContact: cur.buyerContact || '',
+          saleDate: cur.saleDate || '',
+          saleTimestamp: cur.saleTimestamp || '',
+          soldVia: cur.soldVia || 'admin',
+          status: 'active',
+          returnedVia: null,
+          revertedAt: null,
+          createdAt: cur.saleTimestamp ? new Date(cur.saleTimestamp).getTime() : (cur.timestamp || Date.now())
+        });
+      }
+    }
+
+    // Mark the last active sale as reverted — history is never deleted
+    for (let i = saleHistory.length - 1; i >= 0; i--) {
+      if (saleHistory[i].status === 'active') {
+        saleHistory[i].status = 'reverted';
+        saleHistory[i].revertedAt = Date.now();
+        break;
+      }
+    }
+
     await db.ref('pickups/' + targetId).update({
       sold: false,
       salePrice: null,
@@ -2249,7 +2751,8 @@ async function revertSale(orderId) {
       returnDate: null,
       soldVia: null,
       exchangeForReturnId: null,
-      exchangeForOrderId: null
+      exchangeForOrderId: null,
+      saleHistory: saleHistory.length ? saleHistory : null
     });
 
     invalidate('pickups');
@@ -2616,7 +3119,7 @@ async function saveEdit() {
   }
 
   if (editData.sold) {
-    const commission = calculateCommission(value);
+    const commission = getItemCommission(editData, value);
     const grossProfit = salePrice - commission - value;
     const finalProfit = grossProfit - overheadPerPhone;
 
@@ -2629,6 +3132,31 @@ async function saveEdit() {
     updated.profit = grossProfit;
     updated.grossProfit = grossProfit;
     updated.finalNetProfit = finalProfit;
+
+    // Keep the active history entry in sync when the admin edits the sale
+    try {
+      const histSnap = await db.ref('pickups/' + detailOrderId + '/saleHistory').once('value');
+      const prevHist = histSnap.val();
+
+      if (Array.isArray(prevHist) && prevHist.length > 0) {
+        const saleHistory = prevHist.slice();
+        for (let i = saleHistory.length - 1; i >= 0; i--) {
+          if (saleHistory[i].status === 'active') {
+            saleHistory[i].salePrice = salePrice || 0;
+            saleHistory[i].commission = commission;
+            saleHistory[i].grossProfit = grossProfit;
+            saleHistory[i].finalNetProfit = finalProfit;
+            saleHistory[i].buyerName = buyer || '';
+            saleHistory[i].buyerContact = buyerContact || '';
+            saleHistory[i].saleDate = saleDate || '';
+            break;
+          }
+        }
+        updated.saleHistory = saleHistory;
+      }
+    } catch (histErr) {
+      console.warn('Could not sync saleHistory on edit:', histErr);
+    }
   }
 
   if (status === 'on_hold' && editData.status !== 'on_hold') {
@@ -3031,10 +3559,8 @@ async function updateDepositStats() {
   Object.values(pickups).forEach(item => {
     if (item.status === 'pickup') stockValue += item.value || 0;
 
-    if (item.status !== 'on_hold') {
-      totalCommission += item.commission !== undefined
-        ? item.commission
-        : calculateCommission(item.value || 0);
+    if (item.status === 'pickup') {
+      totalCommission += getItemCommission(item);
     }
   });
 
@@ -7028,6 +7554,14 @@ function countLiveInventory(pickups) {
   return Object.values(pickups || {}).filter(item => item && item.status === 'pickup' && !item.sold).length;
 }
 
+// 🆕 Counts ONLY Outside Pickup inventory records (outsidePickup === true).
+// Used by the approval WhatsApp message so the total shows Outside-Only count.
+function countOutsideInventory(pickups) {
+  return Object.values(pickups || {}).filter(item =>
+    item && item.status === 'pickup' && !item.sold && item.outsidePickup === true
+  ).length;
+}
+
 async function approveOutsidePickup(pickupId) {
   if (!pickupId) return;
 
@@ -7083,6 +7617,9 @@ async function approveOutsidePickup(pickupId) {
       status: 'pickup',
       sold: false,
       outsidePickup: true,
+      commission: 0,
+      pickup_incentive_override: 0,
+      reject_incentive_override: 0,
       phoneModel: p.phoneModel || '',
       imei: p.imei || '',
       value: Number(p.value) || 0,
@@ -7135,7 +7672,7 @@ async function approveOutsidePickup(pickupId) {
     }
 
     const committedPickups = transaction.snapshot.val() || {};
-    const inventoryCount = countLiveInventory(committedPickups);
+    const inventoryCount = countOutsideInventory(committedPickups);
     const approvedPickup = { ...p, pickupId, status: 'approved', approvedAt: nowTs };
     const whatsappMessage = buildOutsidePickupMessage(approvedPickup, inventoryCount);
     await db.ref('outside_pickups/' + pickupId).update({
@@ -7233,7 +7770,7 @@ function buildOutsidePickupMessage(p, inventoryCount) {
   if (p.customerName && p.customerName !== 'N/A') lines.push(`Customer: ${p.customerName}`);
   if (p.aadhaarNumber) lines.push(`Aadhaar: ${p.aadhaarNumber}`);
   if (p.billNumber) lines.push(`Bill Number: ${p.billNumber}`);
-  lines.push('Status: Approved', `Total Flipkart Inventory: ${inventoryCount}`);
+  lines.push('Status: Approved', `Total Flipkart Outside Inventory: ${inventoryCount}`);
   return lines.join('\n');
 }
 
@@ -8329,9 +8866,48 @@ let currentReturnTypeFilter = 'all';
 
 async function loadReturns(force = false) {
   try {
-    const data = await getData('returns', force);
+    injectReturnsSummaryUI();
+
+    const [data, pickups] = await Promise.all([
+      getData('returns', force),
+      getData('pickups', force)
+    ]);
+
     allReturns = Object.entries(data || {})
-      .map(([id, item]) => ({ id, ...item }))
+      .map(([id, item]) => {
+        const r = { id, ...item };
+
+        // Legacy returns did not store the sale's financials. Derive them from
+        // the pickup so the Returns table and modal never show a wrong number.
+        const p = pickups[r.originalPickupId];
+        if (p) {
+          const purchase = Number(p.value) || 0;
+          r.originalPurchaseValue = purchase;
+          if (isOutsidePickupItem(p)) {
+            const previousGross = Number(r.originalGrossProfit);
+            const previousFinal = Number(r.originalFinalNetProfit);
+            const hadOverheadSnapshot = Number.isFinite(previousGross) && Number.isFinite(previousFinal);
+            const previousOverhead = hadOverheadSnapshot ? previousGross - previousFinal : overheadPerPhone;
+            r.originalCommission = 0;
+            r.originalGrossProfit = (Number(r.originalSalePrice) || 0) - purchase;
+            if (hadOverheadSnapshot || r.originalFinalNetProfit === undefined || r.originalFinalNetProfit === null) {
+              r.originalFinalNetProfit = r.originalGrossProfit - previousOverhead;
+            }
+          } else {
+            if (r.originalCommission === undefined || r.originalCommission === null) r.originalCommission = getItemCommission(p, purchase);
+            if (r.originalGrossProfit === undefined || r.originalGrossProfit === null) {
+              r.originalGrossProfit = (Number(r.originalSalePrice) || 0) - purchase - (Number(r.originalCommission) || 0);
+            }
+          }
+          if (r.originalFinalNetProfit === undefined || r.originalFinalNetProfit === null) {
+            r.originalFinalNetProfit = (p.finalNetProfit !== undefined && p.finalNetProfit !== null)
+              ? Number(p.finalNetProfit)
+              : (Number(r.originalGrossProfit) - overheadPerPhone);
+          }
+        }
+
+        return r;
+      })
       .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
     setText('returnsBadge', allReturns.length);
     applyReturnsFilters();
@@ -8339,6 +8915,180 @@ async function loadReturns(force = false) {
     console.error('Returns load error:', e);
     showToast('Error loading returns', 'error');
   }
+}
+
+// ================================================================
+// RETURNS SUMMARY — premium stat cards injected above the table
+// ================================================================
+function injectReturnsSummaryUI() {
+  if ($('returnsSummaryGrid')) return;
+
+  const page = $('page-returns');
+  if (!page) return;
+
+  // Insert right after the "Returns" header (the first flex row)
+  const headerRow = page.querySelector('div.flex.flex-wrap');
+  if (!headerRow) return;
+
+  const summaryHTML = `
+    <div id="returnsSummaryGrid" class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
+      <!-- Row 1 -->
+      <div class="glass rounded-xl p-3 shadow-sm border border-gray-100">
+        <div class="flex items-center gap-2 mb-1">
+          <div class="w-8 h-8 bg-rose-100 rounded-lg flex items-center justify-center">
+            <i data-lucide="rotate-ccw" class="w-4 h-4 text-rose-600"></i>
+          </div>
+          <p class="text-[10px] text-gray-500 font-bold uppercase tracking-wide">Total Returns</p>
+        </div>
+        <p class="text-xl font-bold text-gray-800" id="retStatTotal">0</p>
+        <p class="text-[10px] text-gray-400" id="retStatActiveNote">All returns</p>
+      </div>
+
+      <div class="glass rounded-xl p-3 shadow-sm border border-rose-100" style="background:linear-gradient(135deg,#fef2f2,#fee2e2);">
+        <div class="flex items-center gap-2 mb-1">
+          <div class="w-8 h-8 bg-rose-200 rounded-lg flex items-center justify-center">
+            <span class="text-sm">💵</span>
+          </div>
+          <p class="text-[10px] text-rose-700 font-bold uppercase tracking-wide">Money Returns</p>
+        </div>
+        <p class="text-xl font-bold text-rose-700" id="retStatMoneyCount">0</p>
+        <p class="text-[10px] text-rose-600 font-semibold" id="retStatMoneyAmount">₹0 returned</p>
+      </div>
+
+      <div class="glass rounded-xl p-3 shadow-sm border border-purple-100" style="background:linear-gradient(135deg,#faf5ff,#f3e8ff);">
+        <div class="flex items-center gap-2 mb-1">
+          <div class="w-8 h-8 bg-purple-200 rounded-lg flex items-center justify-center">
+            <span class="text-sm">📱</span>
+          </div>
+          <p class="text-[10px] text-purple-700 font-bold uppercase tracking-wide">Exchange Returns</p>
+        </div>
+        <p class="text-xl font-bold text-purple-700" id="retStatExchangeCount">0</p>
+        <p class="text-[10px] text-purple-600 font-semibold" id="retStatExchangeValue">₹0 swapped</p>
+      </div>
+
+      <div class="glass rounded-xl p-3 shadow-sm border border-indigo-100" style="background:linear-gradient(135deg,#eef2ff,#e0e7ff);">
+        <div class="flex items-center gap-2 mb-1">
+          <div class="w-8 h-8 bg-indigo-200 rounded-lg flex items-center justify-center">
+            <i data-lucide="percent" class="w-4 h-4 text-indigo-700"></i>
+          </div>
+          <p class="text-[10px] text-indigo-700 font-bold uppercase tracking-wide">Return Rate</p>
+        </div>
+        <p class="text-xl font-bold text-indigo-700" id="retStatReturnRate">0%</p>
+        <p class="text-[10px] text-indigo-600 font-semibold" id="retStatReturnRateNote">of 0 pickups</p>
+      </div>
+
+      <!-- Row 2 -->
+      <div class="glass rounded-xl p-3 shadow-sm border border-amber-100" style="background:linear-gradient(135deg,#fffbeb,#fef3c7);">
+        <div class="flex items-center gap-2 mb-1">
+          <div class="w-8 h-8 bg-amber-200 rounded-lg flex items-center justify-center">
+            <i data-lucide="tag" class="w-4 h-4 text-amber-700"></i>
+          </div>
+          <p class="text-[10px] text-amber-700 font-bold uppercase tracking-wide">Sale Value Returned</p>
+        </div>
+        <p class="text-xl font-bold text-amber-800" id="retStatSaleValue">₹0</p>
+        <p class="text-[10px] text-amber-600 font-semibold" id="retStatPurchaseValue">₹0 purchase cost</p>
+      </div>
+
+      <div class="glass rounded-xl p-3 shadow-sm border border-gray-100">
+        <div class="flex items-center gap-2 mb-1">
+          <div class="w-8 h-8 bg-amber-100 rounded-lg flex items-center justify-center">
+            <i data-lucide="badge-percent" class="w-4 h-4 text-amber-600"></i>
+          </div>
+          <p class="text-[10px] text-gray-500 font-bold uppercase tracking-wide">Commission Impact</p>
+        </div>
+        <p class="text-xl font-bold text-gray-800" id="retStatCommission">₹0</p>
+        <p class="text-[10px] text-gray-400">On returned phones</p>
+      </div>
+
+      <div class="glass rounded-xl p-3 shadow-sm border border-gray-100">
+        <div class="flex items-center gap-2 mb-1">
+          <div class="w-8 h-8 bg-green-100 rounded-lg flex items-center justify-center">
+            <i data-lucide="trending-down" class="w-4 h-4 text-green-600"></i>
+          </div>
+          <p class="text-[10px] text-gray-500 font-bold uppercase tracking-wide">Gross Profit Impact</p>
+        </div>
+        <p class="text-xl font-bold text-gray-800" id="retStatGrossProfit">₹0</p>
+        <p class="text-[10px] text-gray-400">Revenue lost on returns</p>
+      </div>
+
+      <div class="glass rounded-xl p-3 shadow-sm border border-teal-100" style="background:linear-gradient(135deg,#f0fdfa,#ccfbf1);">
+        <div class="flex items-center gap-2 mb-1">
+          <div class="w-8 h-8 bg-teal-200 rounded-lg flex items-center justify-center">
+            <i data-lucide="wallet" class="w-4 h-4 text-teal-700"></i>
+          </div>
+          <p class="text-[10px] text-teal-700 font-bold uppercase tracking-wide">Final Net Impact</p>
+        </div>
+        <p class="text-xl font-bold text-teal-800" id="retStatFinalProfit">₹0</p>
+        <p class="text-[10px] text-teal-600 font-semibold">After overhead</p>
+      </div>
+    </div>
+  `;
+
+  headerRow.insertAdjacentHTML('afterend', summaryHTML);
+  refreshIcons();
+}
+
+// ================================================================
+// RENDER RETURNS SUMMARY
+// ================================================================
+async function renderReturnsSummary() {
+  const filtered = filteredReturns;
+  const totalAll = allReturns.length;
+  const shownCount = filtered.length;
+
+  let moneyCount = 0, moneyTotal = 0;
+  let exchangeCount = 0, exchangeValue = 0;
+  let saleValueReturned = 0, purchaseValueReturned = 0;
+  let commissionTotal = 0, grossProfitTotal = 0, finalProfitTotal = 0;
+
+  filtered.forEach(r => {
+    if (r.returnType === 'exchange') {
+      exchangeCount++;
+      exchangeValue += Number(r.originalSalePrice) || 0;
+    } else {
+      moneyCount++;
+      moneyTotal += Number(r.returnAmount) || 0;
+    }
+    saleValueReturned += Number(r.originalSalePrice) || 0;
+    purchaseValueReturned += Number(r.originalPurchaseValue) || 0;
+    commissionTotal += Number(r.originalCommission) || 0;
+    grossProfitTotal += Number(r.originalGrossProfit) || 0;
+    finalProfitTotal += Number(r.originalFinalNetProfit) || 0;
+  });
+
+  // Return rate — ALL returns / ALL pickups (unaffected by filter)
+  let totalPickups = 0;
+  try {
+    const pickups = cache.pickups || await getData('pickups', false);
+    Object.values(pickups).forEach(p => {
+      if (p && p.status === 'pickup') totalPickups++;
+    });
+  } catch (_) {}
+
+  const returnRate = totalPickups > 0
+    ? ((totalAll / totalPickups) * 100).toFixed(1)
+    : '0.0';
+
+  setText('retStatTotal', shownCount.toLocaleString('en-IN'));
+  setText('retStatActiveNote', shownCount === totalAll ? 'All returns' : `of ${totalAll} total`);
+
+  setText('retStatMoneyCount', moneyCount.toLocaleString('en-IN'));
+  setText('retStatMoneyAmount', `${formatINR(moneyTotal)} returned`);
+
+  setText('retStatExchangeCount', exchangeCount.toLocaleString('en-IN'));
+  setText('retStatExchangeValue', `${formatINR(exchangeValue)} swapped`);
+
+  setText('retStatSaleValue', formatINR(saleValueReturned));
+  setText('retStatPurchaseValue', `${formatINR(purchaseValueReturned)} purchase cost`);
+
+  setText('retStatCommission', formatINR(commissionTotal));
+  setText('retStatGrossProfit', formatINR(grossProfitTotal));
+  setText('retStatFinalProfit', formatINR(finalProfitTotal));
+
+  setText('retStatReturnRate', `${returnRate}%`);
+  setText('retStatReturnRateNote', `of ${totalPickups.toLocaleString('en-IN')} pickups`);
+
+  refreshIcons();
 }
 
 function setReturnTypeFilter(filter) {
@@ -8369,6 +9119,7 @@ function applyReturnsFilters() {
   filteredReturns = filtered;
   returnsCurrentPage = 1;
   renderReturnsTable();
+  renderReturnsSummary();
 }
 
 function clearReturnFilters() {
@@ -8397,24 +9148,43 @@ function renderReturnsTable() {
   if ($('nextReturnPageBtn')) $('nextReturnPageBtn').disabled = returnsCurrentPage >= totalPages;
 
   if (!pageItems.length) {
-    tbody.innerHTML = `<tr><td colspan="8"><div class="empty-state"><i data-lucide="inbox"></i><p class="text-sm font-medium">No returns match</p></div></td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="10"><div class="empty-state"><i data-lucide="inbox"></i><p class="text-sm font-medium">No returns match</p></div></td></tr>`;
     refreshIcons(); return;
   }
 
   tbody.innerHTML = pageItems.map((r, i) => {
     const n = start + i + 1;
-    const typeBadge = r.returnType === 'money'
-      ? `<span class="badge-status rejected">💵 Money</span>`
-      : `<span class="badge-status approved">📱 Exchange</span>`;
+    const salePrice = Number(r.originalSalePrice) || 0;
+    // Legacy returns get their commission derived in loadReturns(); if even that
+    // is impossible, show "—" instead of inventing a number
+    const hasCommission = r.originalCommission !== undefined && r.originalCommission !== null;
+    const commission = hasCommission ? (Number(r.originalCommission) || 0) : null;
+    const returnAmt = Number(r.returnAmount) || 0;
+    const isExchange = r.returnType === 'exchange';
+
+    const typeBadge = isExchange
+      ? `<span class="badge-status exchange">📱 Exchange</span>`
+      : `<span class="badge-status money">💵 Money</span>`;
+
+    const returnedCell = isExchange
+      ? `<div class="text-xs text-purple-700 font-semibold">${esc(r.exchangeModel || '—')}</div>
+         <div class="text-[10px] text-gray-400 font-mono">${esc(r.exchangeImei || '')}</div>`
+      : `<span class="font-bold text-rose-600">${formatINR(returnAmt)}</span>`;
+
     return `
       <tr class="order-row border-b border-gray-50">
         <td class="py-3 px-4 text-gray-400 font-mono text-xs">${n}</td>
-        <td class="py-3 px-4 font-mono font-bold text-gray-800 text-sm">${esc(r.originalOrderId || '—')}</td>
-        <td class="py-3 px-4 text-gray-600 text-sm">${esc(r.originalModel || '—')}</td>
+        <td class="py-3 px-4">
+          <div class="font-mono font-bold text-gray-800 text-sm">${esc(r.originalOrderId || '—')}</div>
+          <div class="text-[11px] text-gray-500">${esc(r.originalModel || '—')}</div>
+        </td>
         <td class="py-3 px-4 hidden md:table-cell font-mono text-xs text-gray-500">${esc(r.originalImei || '—')}</td>
-        <td class="py-3 px-4 font-bold text-gray-700">${formatINR(Number(r.originalSalePrice) || 0)}</td>
+        <td class="py-3 px-4 text-gray-700 font-bold">${formatINR(salePrice)}</td>
+        <td class="py-3 px-4 text-amber-700 font-semibold">${commission === null ? '—' : formatINR(commission)}</td>
         <td class="py-3 px-4">${typeBadge}</td>
+        <td class="py-3 px-4">${returnedCell}</td>
         <td class="py-3 px-4 hidden sm:table-cell text-xs text-gray-500">${esc(r.returnDate || '—')}</td>
+        <td class="py-3 px-4 hidden lg:table-cell text-xs text-gray-500">${esc(r.originalBuyerName || '—')}</td>
         <td class="py-3 px-4">
           <div class="flex items-center gap-1.5">
             <button onclick="viewReturnDetail('${r.id}')" class="btn-action view"><i data-lucide="eye"></i></button>
@@ -8462,30 +9232,174 @@ function exportReturnsCSV() {
 async function viewReturnDetail(returnId) {
   const r = allReturns.find(x => x.id === returnId);
   if (!r) { showToast('Return not found', 'error'); return; }
+
+  const salePrice = Number(r.originalSalePrice) || 0;
+  const isExchange = r.returnType === 'exchange';
+
+  // Pull purchase value from the pickup — needed for the profit breakdown
+  let purchaseValue = 0;
+  let commission = (r.originalCommission !== undefined && r.originalCommission !== null)
+    ? (Number(r.originalCommission) || 0)
+    : null;
+  let grossProfit = (r.originalGrossProfit !== undefined && r.originalGrossProfit !== null)
+    ? Number(r.originalGrossProfit)
+    : null;
+  let finalNetProfit = (r.originalFinalNetProfit !== undefined && r.originalFinalNetProfit !== null)
+    ? Number(r.originalFinalNetProfit)
+    : null;
+
+  try {
+    const pSnap = await db.ref('pickups/' + r.originalPickupId).once('value');
+    const p = pSnap.val();
+
+    if (p) {
+      purchaseValue = Number(p.value) || 0;
+      if (isOutsidePickupItem(p)) commission = 0;
+      else if (commission === null) commission = getItemCommission(p, purchaseValue);
+      if (isOutsidePickupItem(p) || grossProfit === null) grossProfit = salePrice - purchaseValue - commission;
+      if (finalNetProfit === null) {
+        finalNetProfit = (p.finalNetProfit !== undefined && p.finalNetProfit !== null)
+          ? Number(p.finalNetProfit)
+          : (grossProfit - overheadPerPhone);
+      }
+    }
+  } catch (_) {}
+
+  const commissionDisplay = commission === null ? '—' : formatINR(commission);
+  const grossDisplay = grossProfit === null ? '—' : formatINR(grossProfit);
+  const finalDisplay = finalNetProfit === null ? '—' : formatINR(finalNetProfit);
+
+  // ── Build full cycle history for this phone ─────────────
+  let cycleHistoryHtml = '';
+  try {
+    const pickupSnap = await db.ref('pickups/' + r.originalPickupId).once('value');
+    const pickupItem = pickupSnap.val();
+
+    if (pickupItem) {
+      // The snapshot has no Firebase key; legacy history matching compares
+      // return.originalPickupId against item.id, so restore it here.
+      pickupItem.id = r.originalPickupId;
+
+      const saleHist = buildDisplaySaleHistory(pickupItem);
+      const returnHist = buildDisplayReturnHistory(pickupItem, allReturns.reduce((acc, x) => {
+        acc[x.id] = x;
+        return acc;
+      }, {}));
+
+      if (saleHist.length > 0 || returnHist.length > 0) {
+        const events = [
+          ...saleHist.map(s => ({
+            kind: 'sale',
+            ts: (s.saleTimestamp ? new Date(s.saleTimestamp).getTime() : 0) || (s.createdAt || 0),
+            data: s
+          })),
+          ...returnHist.map(x => ({ kind: 'return', ts: x.createdAt || 0, data: x }))
+        ].sort((a, b) => b.ts - a.ts);
+
+        let histRows = '';
+        events.forEach(ev => {
+          const d = ev.data;
+          if (ev.kind === 'sale') {
+            const badge = d.status === 'active'
+              ? '<span class="badge-status pickup" style="font-size:9px;">✅ Active Sale</span>'
+              : d.status === 'returned'
+                ? '<span class="badge-status returned" style="font-size:9px;">↩️ Returned</span>'
+                : '<span class="badge-status reschedule" style="font-size:9px;">↺ Reverted</span>';
+
+            histRows += `
+              <div class="p-2 rounded-lg border border-emerald-200 bg-emerald-50/50 mb-1.5">
+                <div class="flex justify-between items-center gap-2 mb-1">
+                  <span class="text-[10px] font-bold uppercase text-emerald-800">💰 Sale — ${esc(d.saleDate || '—')}</span>
+                  ${badge}
+                </div>
+                <div class="grid grid-cols-2 gap-1 text-[11px]">
+                  <span>Price: <strong>${formatINR(d.salePrice || 0)}</strong></span>
+                  <span>Commission: <strong class="text-amber-700">${formatINR(d.commission || 0)}</strong></span>
+                  <span class="col-span-2">Buyer: <strong>${esc(d.buyerName || '—')}</strong></span>
+                </div>
+              </div>`;
+          } else {
+            const isExchange = d.returnType === 'exchange';
+            histRows += `
+              <div class="p-2 rounded-lg border border-rose-200 bg-rose-50/50 mb-1.5">
+                <div class="flex justify-between items-center gap-2 mb-1">
+                  <span class="text-[10px] font-bold uppercase text-rose-800">↩️ Return — ${esc(d.returnDate || '—')}</span>
+                  ${d.status === 'active'
+                    ? (isExchange
+                        ? '<span class="badge-status exchange" style="font-size:9px;">📱 Exchange</span>'
+                        : '<span class="badge-status money" style="font-size:9px;">💵 Money</span>')
+                    : '<span class="badge-status reschedule" style="font-size:9px;">↺ Reverted</span>'}
+                </div>
+                <div class="grid grid-cols-2 gap-1 text-[11px]">
+                  ${isExchange
+                    ? `<span class="col-span-2">Exchange: <strong>${esc(d.exchangeModel || '—')}</strong> (${esc(d.exchangeImei || '')})</span>`
+                    : `<span class="col-span-2">Amount Returned: <strong class="text-rose-600">${formatINR(d.returnAmount || 0)}</strong></span>`}
+                  ${d.originalBuyerName ? `<span class="col-span-2 text-gray-500">From buyer: ${esc(d.originalBuyerName)}</span>` : ''}
+                </div>
+              </div>`;
+          }
+        });
+
+        cycleHistoryHtml = `
+          <div class="bg-white border border-gray-200 rounded-xl p-3">
+            <div class="text-[10px] font-bold text-gray-500 uppercase mb-2">📜 Full Cycle History (${events.length} events)</div>
+            <div class="max-h-[220px] overflow-y-auto">${histRows}</div>
+          </div>`;
+      }
+    }
+  } catch (histErr) {
+    console.warn('Cycle history skipped in return detail:', histErr);
+  }
+
   const html = `
     <div class="text-left text-sm space-y-3">
-      <div class="bg-red-50 border border-red-200 rounded-xl p-3">
-        <div class="text-[10px] font-bold text-red-700 uppercase">Return ID</div>
-        <div class="font-mono font-bold text-sm">${esc(r.returnId || r.id)}</div>
+      <div class="bg-red-50 border border-red-200 rounded-xl p-3 flex items-center justify-between">
+        <div>
+          <div class="text-[10px] font-bold text-red-700 uppercase">Return ID</div>
+          <div class="font-mono font-bold text-sm">${esc(r.returnId || r.id)}</div>
+        </div>
+        ${isExchange
+          ? '<span class="badge-status exchange" style="font-size:11px;">📱 Exchange</span>'
+          : '<span class="badge-status money" style="font-size:11px;">💵 Money</span>'}
       </div>
+
       <div class="grid grid-cols-2 gap-2">
-        <div><span class="text-gray-500">Order ID:</span> <strong>${esc(r.originalOrderId || '—')}</strong></div>
+        <div><span class="text-gray-500">Order:</span> <strong>${esc(r.originalOrderId || '—')}</strong></div>
         <div><span class="text-gray-500">Model:</span> <strong>${esc(r.originalModel || '—')}</strong></div>
         <div class="col-span-2"><span class="text-gray-500">IMEI:</span> <strong class="font-mono text-xs">${esc(r.originalImei || '—')}</strong></div>
-        <div><span class="text-gray-500">Sale Price:</span> <strong>${formatINR(Number(r.originalSalePrice) || 0)}</strong></div>
-        <div><span class="text-gray-500">Sale Date:</span> <strong>${esc(r.originalSaleDate || '—')}</strong></div>
-        <div class="col-span-2"><span class="text-gray-500">Buyer:</span> <strong>${esc(r.originalBuyerName || '—')}</strong></div>
-        <div><span class="text-gray-500">Return Date:</span> <strong>${esc(r.returnDate || '—')}</strong></div>
-        <div><span class="text-gray-500">Type:</span> <strong>${r.returnType === 'money' ? '💵 Money' : '📱 Exchange'}</strong></div>
-        ${r.returnType === 'money'
-          ? `<div class="col-span-2"><span class="text-gray-500">Amount Returned:</span> <strong>${formatINR(Number(r.returnAmount) || 0)}</strong></div>`
-          : `<div class="col-span-2"><span class="text-gray-500">Exchange Phone:</span> <strong>${esc(r.exchangeModel || '—')} (${esc(r.exchangeImei || '—')})</strong></div>
-             <div class="col-span-2"><span class="text-gray-500">Exchange Order:</span> <strong class="font-mono text-xs">${esc(r.exchangeOrderId || '—')}</strong></div>`}
-        <div class="col-span-2 text-[11px] text-gray-400">By ${esc(r.createdByName || r.createdBy || '—')} · ${new Date(r.createdAt || 0).toLocaleString('en-IN')}</div>
       </div>
+
+      <div class="bg-gray-50 border border-gray-200 rounded-xl p-3">
+        <div class="text-[10px] font-bold text-gray-500 uppercase mb-1.5">💰 Original Sale</div>
+        <div class="grid grid-cols-2 gap-2 text-xs">
+          <div><span class="text-gray-500">Sale Price:</span> <strong>${formatINR(salePrice)}</strong></div>
+          <div><span class="text-gray-500">Commission:</span> <strong class="text-amber-700">${commissionDisplay}</strong></div>
+          <div><span class="text-gray-500">Purchase:</span> <strong>${formatINR(purchaseValue)}</strong></div>
+          <div><span class="text-gray-500">Gross Profit:</span> <strong class="${(grossProfit || 0) >= 0 ? 'text-green-600' : 'text-red-600'}">${grossDisplay}</strong></div>
+          <div><span class="text-gray-500">Final Net:</span> <strong class="${(finalNetProfit || 0) >= 0 ? 'text-blue-600' : 'text-red-600'}">${finalDisplay}</strong></div>
+          <div><span class="text-gray-500">Buyer:</span> <strong>${esc(r.originalBuyerName || '—')}</strong></div>
+          <div class="col-span-2"><span class="text-gray-500">Sale Date:</span> <strong>${esc(r.originalSaleDate || '—')}</strong></div>
+        </div>
+      </div>
+
+      <div class="bg-rose-50 border border-rose-200 rounded-xl p-3">
+        <div class="text-[10px] font-bold text-rose-700 uppercase mb-1.5">↩️ Return Info</div>
+        <div class="grid grid-cols-2 gap-2 text-xs">
+          <div><span class="text-gray-500">Return Date:</span> <strong>${esc(r.returnDate || '—')}</strong></div>
+          <div><span class="text-gray-500">Type:</span> <strong>${isExchange ? '📱 Exchange' : '💵 Money'}</strong></div>
+          ${isExchange
+            ? `<div class="col-span-2"><span class="text-gray-500">Exchange Phone:</span> <strong>${esc(r.exchangeModel || '—')} (${esc(r.exchangeImei || '—')})</strong></div>
+               <div class="col-span-2"><span class="text-gray-500">Exchange Order:</span> <strong class="font-mono text-xs">${esc(r.exchangeOrderId || '—')}</strong></div>`
+            : `<div class="col-span-2"><span class="text-gray-500">Amount Returned:</span> <strong class="text-rose-600">${formatINR(Number(r.returnAmount) || 0)}</strong></div>`}
+        </div>
+      </div>
+
+      ${cycleHistoryHtml}
+      <div class="text-[11px] text-gray-400 border-t pt-2">By ${esc(r.createdByName || r.createdBy || '—')} · ${new Date(r.createdAt || 0).toLocaleString('en-IN')}</div>
     </div>`;
+
   const res = await Swal.fire({
-    title: 'Return Details', html, width: 'min(560px, 96vw)',
+    title: 'Return Details', html, width: 'min(600px, 96vw)',
     showCancelButton: true,
     confirmButtonText: 'Close', cancelButtonText: 'Delete Return',
     confirmButtonColor: '#4f46e5', cancelButtonColor: '#dc2626'
@@ -8519,20 +9433,26 @@ async function deleteReturn(returnId) {
       } else {
         const restoredSalePrice = Number(r.originalSalePrice || pickup.lastSalePrice || 0);
         const purchase = Number(pickup.value || 0);
-        const commission = calculateCommission(purchase);
+        // Prefer the commission that was actually booked, not today's bracket rule
+        const commission = getItemCommission(pickup, purchase);
         const grossProfit = restoredSalePrice - purchase - commission;
+        // Restore the profit that was booked, so the sale does not silently
+        // lose (or gain) overhead just because the return was deleted
+        const restoredFinal = (r.originalFinalNetProfit !== undefined && r.originalFinalNetProfit !== null)
+          ? Number(r.originalFinalNetProfit)
+          : (grossProfit - overheadPerPhone);
         await db.ref('pickups/' + r.originalPickupId).update({
           sold: true, returned: false,
           returnDate: null, returnId: null,
           salePrice: restoredSalePrice,
           buyerName: r.originalBuyerName || pickup.lastBuyerName || '',
-          buyerContact: pickup.buyerContact || '',
+          buyerContact: r.originalBuyerContact || pickup.lastBuyerContact || '',
           saleDate: r.originalSaleDate || pickup.lastSaleDate || '',
           // Restore the original sale timestamp so the phone keeps its place in
           // the Sales list (sorted by saleTimestamp) instead of jumping to the top
           saleTimestamp: r.originalSaleTimestamp || pickup.lastSaleTimestamp || new Date().toISOString(),
           commission, grossProfit, profit: grossProfit,
-          finalNetProfit: grossProfit
+          finalNetProfit: restoredFinal
         });
       }
     }
@@ -8562,7 +9482,47 @@ async function deleteReturn(returnId) {
       }
     }
 
-    // 3. Delete return record
+    // 3. History: mark the return reverted; re-activate the sale only if we
+    //    actually restored this pickup (not when it was re-sold meanwhile)
+    try {
+      if (pickup) {
+        const retHist = Array.isArray(pickup.returnHistory) ? pickup.returnHistory.slice() : [];
+        const saleHist = Array.isArray(pickup.saleHistory) ? pickup.saleHistory.slice() : [];
+        const saleWasRestored = pickup.sold !== true;
+        let changed = false;
+
+        for (let i = retHist.length - 1; i >= 0; i--) {
+          if (retHist[i].returnId === returnId && retHist[i].status === 'active') {
+            retHist[i].status = 'reverted';
+            retHist[i].revertedAt = Date.now();
+            changed = true;
+            break;
+          }
+        }
+
+        if (saleWasRestored) {
+          for (let i = saleHist.length - 1; i >= 0; i--) {
+            if (saleHist[i].returnedVia === returnId) {
+              saleHist[i].status = 'active';
+              saleHist[i].returnedVia = null;
+              changed = true;
+              break;
+            }
+          }
+        }
+
+        if (changed) {
+          await db.ref('pickups/' + r.originalPickupId).update({
+            returnHistory: retHist.length ? retHist : null,
+            saleHistory: saleHist.length ? saleHist : null
+          });
+        }
+      }
+    } catch (histErr) {
+      console.warn('History update on deleteReturn failed (non-blocking):', histErr);
+    }
+
+    // 4. Delete return record
     await db.ref('returns/' + returnId).remove();
 
     invalidate('pickups', 'returns');
@@ -8681,6 +9641,13 @@ async function openAddReturnModal() {
 }
 
 async function processAdminReturn({ pickupId, date, type, amount, exchangeId }) {
+  // Tracked outside try{} so the catch block can roll back a half-finished return
+  let returnId = null;
+  let exchangePhone = null;
+  let exchangeClaimed = false;
+  let returnRecordWritten = false;
+  let mainUpdateDone = false;
+
   try {
     const pickSnap = await db.ref('pickups/' + pickupId).once('value');
     const pickup = pickSnap.val();
@@ -8688,7 +9655,6 @@ async function processAdminReturn({ pickupId, date, type, amount, exchangeId }) 
       showToast('Phone is no longer eligible for return', 'error'); return;
     }
 
-    let exchangePhone = null;
     if (type === 'exchange') {
       const exSnap = await db.ref('pickups/' + exchangeId).once('value');
       exchangePhone = exSnap.val();
@@ -8697,8 +9663,16 @@ async function processAdminReturn({ pickupId, date, type, amount, exchangeId }) 
       }
     }
 
-    const returnId = 'ret_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5);
+    returnId = 'ret_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5);
     const originalSalePrice = Number(pickup.salePrice) || 0;
+    const purchaseVal = Number(pickup.value) || 0;
+    const originalCommission = getItemCommission(pickup, purchaseVal);
+    const originalGrossProfit = isOutsidePickupItem(pickup)
+      ? (originalSalePrice - purchaseVal)
+      : (pickup.grossProfit !== undefined ? (Number(pickup.grossProfit) || 0) : (originalSalePrice - purchaseVal - originalCommission));
+    const originalFinalNetProfit = (pickup.finalNetProfit !== undefined && pickup.finalNetProfit !== null)
+      ? Number(pickup.finalNetProfit)
+      : (originalGrossProfit - overheadPerPhone);
 
     const record = {
       returnId, source: 'flipkart',
@@ -8707,9 +9681,13 @@ async function processAdminReturn({ pickupId, date, type, amount, exchangeId }) 
       originalModel: pickup.phoneModel || '—',
       originalImei: pickup.imei || '—',
       originalSalePrice,
+      originalCommission,
+      originalGrossProfit,
+      originalFinalNetProfit,
       originalSaleDate: pickup.saleDate || '',
       originalSaleTimestamp: pickup.saleTimestamp || '',
       originalBuyerName: pickup.buyerName || '',
+      originalBuyerContact: pickup.buyerContact || '',
       returnDate: date,
       returnType: type,
       returnAmount: type === 'money' ? amount : 0,
@@ -8722,7 +9700,121 @@ async function processAdminReturn({ pickupId, date, type, amount, exchangeId }) 
       createdBy: 'admin', createdByName: 'Admin', createdByUsername: 'admin'
     };
 
+    // ── Append-only history ─────────────────────────────────
+    const saleHistory = Array.isArray(pickup.saleHistory) ? pickup.saleHistory.slice() : [];
+    const returnHistory = Array.isArray(pickup.returnHistory) ? pickup.returnHistory.slice() : [];
+
+    // A sale made before history tracking has no entry yet — capture it now,
+    // because the sale fields on the pickup are wiped a few lines below
+    if (saleHistory.length === 0 && pickup.sold === true) {
+      saleHistory.push({
+        saleId: 'legacy_sale_' + (pickup.saleTimestamp || pickup.timestamp || Date.now()),
+        salePrice: originalSalePrice,
+        commission: originalCommission,
+        grossProfit: originalGrossProfit,
+        finalNetProfit: originalFinalNetProfit,
+        buyerName: pickup.buyerName || '',
+        buyerContact: pickup.buyerContact || '',
+        saleDate: pickup.saleDate || '',
+        saleTimestamp: pickup.saleTimestamp || '',
+        soldVia: pickup.soldVia || 'admin',
+        status: 'active',
+        returnedVia: null,
+        revertedAt: null,
+        createdAt: pickup.saleTimestamp ? new Date(pickup.saleTimestamp).getTime() : (pickup.timestamp || Date.now())
+      });
+    }
+
+    // Mark the last active sale as returned
+    for (let i = saleHistory.length - 1; i >= 0; i--) {
+      if (saleHistory[i].status === 'active') {
+        saleHistory[i].status = 'returned';
+        saleHistory[i].returnedVia = returnId;
+        break;
+      }
+    }
+
+    returnHistory.push({
+      returnId,
+      returnType: type,
+      returnAmount: type === 'money' ? amount : 0,
+      returnDate: date,
+      salePriceAtReturn: originalSalePrice,
+      commissionAtReturn: originalCommission,
+      grossProfitAtReturn: originalGrossProfit,
+      finalNetProfitAtReturn: originalFinalNetProfit,
+      originalBuyerName: pickup.buyerName || '',
+      exchangeOrderId: record.exchangeOrderId,
+      exchangeModel: record.exchangeModel,
+      exchangeImei: record.exchangeImei,
+      status: 'active',
+      revertedAt: null,
+      createdAt: Date.now()
+    });
+
+    // ── Claim the exchange phone FIRST, atomically ───────────
+    // A transaction re-checks `sold` at write time, so two admins can never
+    // both hand out the same exchange phone (no read-then-write race).
+    if (type === 'exchange' && exchangeId) {
+      const exSaleHistory = Array.isArray(exchangePhone.saleHistory) ? exchangePhone.saleHistory.slice() : [];
+      exSaleHistory.push({
+        saleId: 'sale_' + Date.now() + '_ex' + Math.random().toString(36).slice(2, 5),
+        salePrice: 0,
+        commission: 0,
+        grossProfit: 0,
+        finalNetProfit: 0,
+        buyerName: 'Exchange for ' + (pickup.orderId || pickupId),
+        buyerContact: '',
+        saleDate: date,
+        saleTimestamp: new Date().toISOString(),
+        soldVia: 'exchange',
+        status: 'active',
+        returnedVia: null,
+        revertedAt: null,
+        createdAt: Date.now()
+      });
+
+      const exTx = await db.ref('pickups/' + exchangeId).transaction(current => {
+        // Firebase may first call this with null (value not cached yet); returning
+        // it unchanged makes Firebase retry with the real server value.
+        if (current === null) return current;
+        if (current.sold === true || current.status !== 'pickup') return;   // abort
+
+        return Object.assign({}, current, {
+          sold: true,
+          salePrice: 0,
+          buyerName: 'Exchange for ' + (pickup.orderId || pickupId),
+          buyerContact: '',
+          saleDate: date,
+          saleTimestamp: new Date().toISOString(),
+          soldVia: 'exchange',
+          exchangeForReturnId: returnId,
+          exchangeForOrderId: pickup.orderId || pickupId,
+          salesBy: 'admin',
+          salesByName: 'Admin',
+          commission: 0,
+          grossProfit: 0,
+          finalNetProfit: 0,
+          profit: 0,
+          // A returned phone can be handed out as an exchange too — clear the old
+          // return flag or it becomes phantom-sold (sold:true + returned:true)
+          returned: false,
+          returnId: null,
+          returnDate: null,
+          saleHistory: exSaleHistory
+        });
+      });
+
+      const exAfter = exTx.snapshot ? exTx.snapshot.val() : null;
+      if (!exTx.committed || !exAfter || exAfter.exchangeForReturnId !== returnId) {
+        showToast('Exchange phone was just sold by another session. Please choose a different phone.', 'error');
+        return;   // nothing has been written yet
+      }
+      exchangeClaimed = true;
+    }
+
     await db.ref('returns/' + returnId).set(record);
+    returnRecordWritten = true;
 
     // Single atomic multi-path write: original returned + exchange sold,
     // so a failure can never leave the pair half-updated.
@@ -8735,6 +9827,7 @@ async function processAdminReturn({ pickupId, date, type, amount, exchangeId }) 
       [`pickups/${pickupId}/lastSaleDate`]: pickup.saleDate || '',
       [`pickups/${pickupId}/lastSaleTimestamp`]: pickup.saleTimestamp || '',
       [`pickups/${pickupId}/lastBuyerName`]: pickup.buyerName || '',
+      [`pickups/${pickupId}/lastBuyerContact`]: pickup.buyerContact || '',
       [`pickups/${pickupId}/salePrice`]: null,
       [`pickups/${pickupId}/buyerName`]: null,
       [`pickups/${pickupId}/buyerContact`]: null,
@@ -8743,28 +9836,14 @@ async function processAdminReturn({ pickupId, date, type, amount, exchangeId }) 
       [`pickups/${pickupId}/grossProfit`]: null,
       [`pickups/${pickupId}/finalNetProfit`]: null,
       [`pickups/${pickupId}/profit`]: null,
-      [`pickups/${pickupId}/commission`]: null
+      [`pickups/${pickupId}/commission`]: null,
+      [`pickups/${pickupId}/saleHistory`]: saleHistory.length ? saleHistory : null,
+      [`pickups/${pickupId}/returnHistory`]: returnHistory.length ? returnHistory : null
     };
 
-    if (type === 'exchange' && exchangeId) {
-      updates[`pickups/${exchangeId}/sold`] = true;
-      updates[`pickups/${exchangeId}/salePrice`] = 0;
-      updates[`pickups/${exchangeId}/buyerName`] = 'Exchange for ' + (pickup.orderId || pickupId);
-      updates[`pickups/${exchangeId}/buyerContact`] = '';
-      updates[`pickups/${exchangeId}/saleDate`] = date;
-      updates[`pickups/${exchangeId}/saleTimestamp`] = new Date().toISOString();
-      updates[`pickups/${exchangeId}/soldVia`] = 'exchange';
-      updates[`pickups/${exchangeId}/exchangeForReturnId`] = returnId;
-      updates[`pickups/${exchangeId}/exchangeForOrderId`] = pickup.orderId || pickupId;
-      updates[`pickups/${exchangeId}/salesBy`] = 'admin';
-      updates[`pickups/${exchangeId}/salesByName`] = 'Admin';
-      updates[`pickups/${exchangeId}/commission`] = 0;
-      updates[`pickups/${exchangeId}/grossProfit`] = 0;
-      updates[`pickups/${exchangeId}/finalNetProfit`] = 0;
-      updates[`pickups/${exchangeId}/profit`] = 0;
-    }
 
     await db.ref().update(updates);
+    mainUpdateDone = true;
 
     // Update live inventory count on the return record
     const allSnap = await db.ref('pickups').once('value');
@@ -8782,6 +9861,37 @@ async function processAdminReturn({ pickupId, date, type, amount, exchangeId }) 
     if (currentPageView === 'sales') loadSales(true);
   } catch (e) {
     console.error('Process return error:', e);
+
+    // Undo partial work so a failure never leaves a phantom exchange sale or an orphan return record
+    if (!mainUpdateDone) {
+      try {
+        if (exchangeClaimed && exchangeId) {
+          const prev = {
+            sold: false, salePrice: null, buyerName: null, buyerContact: null,
+            saleDate: null, saleTimestamp: null, soldVia: null,
+            exchangeForReturnId: null, exchangeForOrderId: null,
+            salesBy: null, salesByName: null,
+            commission: exchangePhone.commission ?? null,
+            grossProfit: exchangePhone.grossProfit ?? null,
+            finalNetProfit: exchangePhone.finalNetProfit ?? null,
+            profit: exchangePhone.profit ?? null,
+            returned: exchangePhone.returned ?? null,
+            returnId: exchangePhone.returnId ?? null,
+            returnDate: exchangePhone.returnDate ?? null,
+            saleHistory: exchangePhone.saleHistory ?? null
+          };
+          await db.ref('pickups/' + exchangeId).transaction(cur => {
+            if (!cur || cur.exchangeForReturnId !== returnId) return cur;
+            return Object.assign({}, cur, prev);
+          });
+        }
+        if (returnRecordWritten && returnId) {
+          await db.ref('returns/' + returnId).remove();
+        }
+      } catch (rbErr) {
+        console.error('Return rollback failed:', rbErr);
+      }
+    }
     showToast('Failed to process return', 'error');
   }
 }
@@ -8798,3 +9908,7 @@ window.deleteReturn          = deleteReturn;
 window.openAddReturnModal    = openAddReturnModal;
 window.toggleAdminReturnType = toggleAdminReturnType;
 window.refreshAdminReturnExchangeOptions = refreshAdminReturnExchangeOptions;
+window.renderReturnsSummary  = renderReturnsSummary;
+window.toggleInventoryReturnedOnly = toggleInventoryReturnedOnly;
+window.setInventorySort      = setInventorySort;
+window.setSalesTypeFilter    = setSalesTypeFilter;

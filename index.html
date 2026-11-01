@@ -40,6 +40,21 @@
         .badge-status.on_hold { background: #e0e7ff; color: #3730a3; }
         .badge-status.approved { background: #d1fae5; color: #065f46; }
         .badge-status.admin { background: #ede9fe; color: #5b21b6; }
+        .badge-status.returned {
+          background: #fef3c7;
+          color: #92400e;
+          border: 1px solid #fde68a;
+        }
+        .badge-status.exchange {
+          background: #ede9fe;
+          color: #5b21b6;
+          border: 1px solid #ddd6fe;
+        }
+        .badge-status.money {
+          background: #fee2e2;
+          color: #991b1b;
+          border: 1px solid #fecaca;
+        }
         .fade-in { animation: fadeIn 0.35s ease; }
         @keyframes fadeIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
         .modal-overlay { backdrop-filter: blur(6px); background: rgba(15,23,42,0.5); }
@@ -691,6 +706,62 @@
             border-color: #a7f3d0;
             background: #ecfdf5;
         }
+
+        /* ================================================================
+           🆕 MOBILE-ONLY: OUTSIDE PICKUPS — TOUCH & SCROLL USABILITY FIX
+           Scope: only #page-outside-pickups on phones (max-width: 640px)
+           Does NOT touch desktop, other sections, or any backend logic
+           ================================================================ */
+        @media (max-width: 640px) {
+
+          /* Larger tap targets for row action buttons — prevents mis-taps on nearby icons */
+          #page-outside-pickups .table-wrap .btn-action {
+            min-width: 40px;
+            min-height: 40px;
+            padding: 8px 10px !important;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            touch-action: manipulation;
+            -webkit-tap-highlight-color: transparent;
+          }
+
+          #page-outside-pickups .table-wrap .btn-action i {
+            width: 16px !important;
+            height: 16px !important;
+          }
+
+          /* Wider gaps between action buttons — stops one tap hitting the wrong button */
+          #page-outside-pickups .table-wrap td .flex.items-center {
+            gap: 10px !important;
+          }
+
+          /* Taller rows — easier to tap, less accidental icon triggers */
+          #page-outside-pickups .table-wrap td {
+            padding-top: 12px !important;
+            padding-bottom: 12px !important;
+          }
+
+          /* Bigger filter chips */
+          #page-outside-pickups .filter-chip {
+            min-height: 36px;
+            padding: 8px 14px !important;
+            font-size: 12px !important;
+            touch-action: manipulation;
+          }
+
+          /* Smooth momentum scroll on the table + contain horizontal overscroll */
+          #page-outside-pickups .table-wrap {
+            -webkit-overflow-scrolling: touch;
+            overscroll-behavior-x: contain;
+          }
+
+          /* Disable double-tap zoom delay on all buttons within this section */
+          #page-outside-pickups button {
+            touch-action: manipulation;
+            -webkit-tap-highlight-color: transparent;
+          }
+        }
     </style>
 </head>
 <body>
@@ -1143,12 +1214,6 @@
 
             <!-- ===== 9.1: Inventory Search ===== -->
             <div class="glass rounded-2xl p-4 shadow-sm border border-gray-100 mb-4">
-                <div class="flex flex-wrap items-center gap-2 mb-3">
-                    <span class="text-xs font-bold text-gray-500 mr-1">Inventory Type:</span>
-                    <button class="filter-chip active" data-inventory-type-filter="all" onclick="setInventoryTypeFilter('all')">All</button>
-                    <button class="filter-chip" data-inventory-type-filter="regular" onclick="setInventoryTypeFilter('regular')">Only Inventory</button>
-                    <button class="filter-chip" data-inventory-type-filter="outside" onclick="setInventoryTypeFilter('outside')">Outside Inventory</button>
-                </div>
                 <div class="flex flex-wrap items-center gap-2">
                     <div class="search-wrapper w-full sm:w-auto flex-1">
                         <input type="text" id="inventorySearch" placeholder="🔍 Smart search: Model, IMEI, Customer…" class="w-full px-4 py-2 border border-gray-200 rounded-xl text-sm outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100" autocomplete="off" />
@@ -1156,6 +1221,22 @@
                     </div>
                     <button onclick="applyInventorySearch()" class="px-4 py-2 bg-indigo-600 text-white rounded-xl text-sm font-semibold hover:bg-indigo-700 transition">Search</button>
                     <button onclick="clearInventorySearch()" class="px-4 py-2 bg-gray-100 text-gray-600 rounded-xl text-sm font-semibold hover:bg-gray-200 transition">Clear</button>
+                </div>
+                <div class="flex flex-wrap items-center gap-2 mt-3 pt-3 border-t border-gray-100">
+                    <span class="text-xs font-bold text-gray-500 mr-1">Source:</span>
+                    <button class="filter-chip active" data-inventory-type-filter="all" onclick="setInventoryTypeFilter('all')">All inventory</button>
+                    <button class="filter-chip" data-inventory-type-filter="regular" onclick="setInventoryTypeFilter('regular')">Order pickups</button>
+                    <button class="filter-chip" data-inventory-type-filter="outside" onclick="setInventoryTypeFilter('outside')">Outside pickups</button>
+                    <button id="invFilterReturnedBtn" class="filter-chip" onclick="toggleInventoryReturnedOnly()">↩️ Only Returned</button>
+                    <span class="text-xs font-bold text-gray-500 ml-2 mr-1">Sort:</span>
+                    <select id="inventorySortSelect" onchange="setInventorySort(this.value)" class="px-3 py-1 border border-gray-200 rounded-lg text-xs font-semibold text-gray-600 outline-none focus:border-indigo-400 bg-white">
+                        <option value="default">Default (newest pickup)</option>
+                        <option value="price_desc">Price: high → low</option>
+                        <option value="price_asc">Price: low → high</option>
+                        <option value="comm_desc">Commission: high → low</option>
+                        <option value="oldest">Longest in stock</option>
+                        <option value="newest">Shortest in stock</option>
+                    </select>
                 </div>
             </div>
 
@@ -1238,6 +1319,12 @@
                     <button onclick="applySalesFilters()" class="px-4 py-2 bg-indigo-600 text-white rounded-xl text-sm font-semibold hover:bg-indigo-700 transition">Apply</button>
                     <button onclick="clearSalesFilters()" class="px-4 py-2 bg-gray-100 text-gray-600 rounded-xl text-sm font-semibold hover:bg-gray-200 transition">Clear</button>
                 </div>
+                <div class="flex flex-wrap items-center gap-2 mt-3 pt-3 border-t border-gray-100">
+                    <span class="text-xs font-bold text-gray-500 mr-1">Source:</span>
+                    <button class="filter-chip active" data-sales-type-filter="all" onclick="setSalesTypeFilter('all')">All</button>
+                    <button class="filter-chip" data-sales-type-filter="inventory" onclick="setSalesTypeFilter('inventory')">Inventory Sold Out</button>
+                    <button class="filter-chip" data-sales-type-filter="outside" onclick="setSalesTypeFilter('outside')">Outside Sold</button>
+                </div>
             </div>
 
             <!-- ===== 10.3: Sales Table ===== -->
@@ -1285,6 +1372,74 @@
                 </div>
             </div>
 
+            <!-- ===== 10B.0: Returns Summary Cards ===== -->
+            <div id="returnsSummaryGrid" class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
+                <div class="glass rounded-xl p-3 shadow-sm border border-gray-100">
+                    <div class="flex items-center gap-2 mb-1">
+                        <div class="w-8 h-8 bg-rose-100 rounded-lg flex items-center justify-center"><i data-lucide="rotate-ccw" class="w-4 h-4 text-rose-600"></i></div>
+                        <p class="text-[10px] text-gray-500 font-bold uppercase tracking-wide">Total Returns</p>
+                    </div>
+                    <p class="text-xl font-bold text-gray-800" id="retStatTotal">0</p>
+                    <p class="text-[10px] text-gray-400" id="retStatActiveNote">All returns</p>
+                </div>
+                <div class="glass rounded-xl p-3 shadow-sm border border-rose-100" style="background:linear-gradient(135deg,#fef2f2,#fee2e2);">
+                    <div class="flex items-center gap-2 mb-1">
+                        <div class="w-8 h-8 bg-rose-200 rounded-lg flex items-center justify-center"><span class="text-sm">💵</span></div>
+                        <p class="text-[10px] text-rose-700 font-bold uppercase tracking-wide">Money Returns</p>
+                    </div>
+                    <p class="text-xl font-bold text-rose-700" id="retStatMoneyCount">0</p>
+                    <p class="text-[10px] text-rose-600 font-semibold" id="retStatMoneyAmount">₹0 returned</p>
+                </div>
+                <div class="glass rounded-xl p-3 shadow-sm border border-purple-100" style="background:linear-gradient(135deg,#faf5ff,#f3e8ff);">
+                    <div class="flex items-center gap-2 mb-1">
+                        <div class="w-8 h-8 bg-purple-200 rounded-lg flex items-center justify-center"><span class="text-sm">📱</span></div>
+                        <p class="text-[10px] text-purple-700 font-bold uppercase tracking-wide">Exchange Returns</p>
+                    </div>
+                    <p class="text-xl font-bold text-purple-700" id="retStatExchangeCount">0</p>
+                    <p class="text-[10px] text-purple-600 font-semibold" id="retStatExchangeValue">₹0 swapped</p>
+                </div>
+                <div class="glass rounded-xl p-3 shadow-sm border border-indigo-100" style="background:linear-gradient(135deg,#eef2ff,#e0e7ff);">
+                    <div class="flex items-center gap-2 mb-1">
+                        <div class="w-8 h-8 bg-indigo-200 rounded-lg flex items-center justify-center"><i data-lucide="percent" class="w-4 h-4 text-indigo-700"></i></div>
+                        <p class="text-[10px] text-indigo-700 font-bold uppercase tracking-wide">Return Rate</p>
+                    </div>
+                    <p class="text-xl font-bold text-indigo-700" id="retStatReturnRate">0%</p>
+                    <p class="text-[10px] text-indigo-600 font-semibold" id="retStatReturnRateNote">of 0 pickups</p>
+                </div>
+                <div class="glass rounded-xl p-3 shadow-sm border border-amber-100" style="background:linear-gradient(135deg,#fffbeb,#fef3c7);">
+                    <div class="flex items-center gap-2 mb-1">
+                        <div class="w-8 h-8 bg-amber-200 rounded-lg flex items-center justify-center"><i data-lucide="tag" class="w-4 h-4 text-amber-700"></i></div>
+                        <p class="text-[10px] text-amber-700 font-bold uppercase tracking-wide">Sale Value Returned</p>
+                    </div>
+                    <p class="text-xl font-bold text-amber-800" id="retStatSaleValue">₹0</p>
+                    <p class="text-[10px] text-amber-600 font-semibold" id="retStatPurchaseValue">₹0 purchase cost</p>
+                </div>
+                <div class="glass rounded-xl p-3 shadow-sm border border-gray-100">
+                    <div class="flex items-center gap-2 mb-1">
+                        <div class="w-8 h-8 bg-amber-100 rounded-lg flex items-center justify-center"><i data-lucide="badge-percent" class="w-4 h-4 text-amber-600"></i></div>
+                        <p class="text-[10px] text-gray-500 font-bold uppercase tracking-wide">Commission Impact</p>
+                    </div>
+                    <p class="text-xl font-bold text-gray-800" id="retStatCommission">₹0</p>
+                    <p class="text-[10px] text-gray-400">On returned phones</p>
+                </div>
+                <div class="glass rounded-xl p-3 shadow-sm border border-gray-100">
+                    <div class="flex items-center gap-2 mb-1">
+                        <div class="w-8 h-8 bg-green-100 rounded-lg flex items-center justify-center"><i data-lucide="trending-down" class="w-4 h-4 text-green-600"></i></div>
+                        <p class="text-[10px] text-gray-500 font-bold uppercase tracking-wide">Gross Profit Impact</p>
+                    </div>
+                    <p class="text-xl font-bold text-gray-800" id="retStatGrossProfit">₹0</p>
+                    <p class="text-[10px] text-gray-400" id="retStatGrossNote">Revenue lost</p>
+                </div>
+                <div class="glass rounded-xl p-3 shadow-sm border border-teal-100" style="background:linear-gradient(135deg,#f0fdfa,#ccfbf1);">
+                    <div class="flex items-center gap-2 mb-1">
+                        <div class="w-8 h-8 bg-teal-200 rounded-lg flex items-center justify-center"><i data-lucide="wallet" class="w-4 h-4 text-teal-700"></i></div>
+                        <p class="text-[10px] text-teal-700 font-bold uppercase tracking-wide">Final Net Impact</p>
+                    </div>
+                    <p class="text-xl font-bold text-teal-800" id="retStatFinalProfit">₹0</p>
+                    <p class="text-[10px] text-teal-600 font-semibold">After overhead</p>
+                </div>
+            </div>
+
             <!-- ===== 10B.1: Returns Filters ===== -->
             <div class="glass rounded-2xl p-4 shadow-sm border border-gray-100 mb-4">
                 <div class="flex flex-wrap items-center gap-2">
@@ -1316,17 +1471,19 @@
                         <thead>
                             <tr class="bg-gray-50 border-b border-gray-100">
                                 <th class="text-left py-3 px-4 text-xs font-bold text-gray-500 uppercase">#</th>
-                                <th class="text-left py-3 px-4 text-xs font-bold text-gray-500 uppercase">Order ID</th>
-                                <th class="text-left py-3 px-4 text-xs font-bold text-gray-500 uppercase">Model</th>
+                                <th class="text-left py-3 px-4 text-xs font-bold text-gray-500 uppercase">Order / Model</th>
                                 <th class="text-left py-3 px-4 text-xs font-bold text-gray-500 uppercase hidden md:table-cell">IMEI</th>
                                 <th class="text-left py-3 px-4 text-xs font-bold text-gray-500 uppercase">Sale Price</th>
+                                <th class="text-left py-3 px-4 text-xs font-bold text-gray-500 uppercase">Commission</th>
                                 <th class="text-left py-3 px-4 text-xs font-bold text-gray-500 uppercase">Type</th>
+                                <th class="text-left py-3 px-4 text-xs font-bold text-gray-500 uppercase">Returned</th>
                                 <th class="text-left py-3 px-4 text-xs font-bold text-gray-500 uppercase hidden sm:table-cell">Return Date</th>
+                                <th class="text-left py-3 px-4 text-xs font-bold text-gray-500 uppercase hidden lg:table-cell">Original Buyer</th>
                                 <th class="text-left py-3 px-4 text-xs font-bold text-gray-500 uppercase">Actions</th>
                             </tr>
                         </thead>
                         <tbody id="returnsTableBody">
-                            <tr><td colspan="8"><div class="empty-state"><i data-lucide="inbox"></i><p class="text-sm font-medium">No returns yet</p></div></td></tr>
+                            <tr><td colspan="10"><div class="empty-state"><i data-lucide="inbox"></i><p class="text-sm font-medium">No returns yet</p></div></td></tr>
                         </tbody>
                     </table>
                 </div>
