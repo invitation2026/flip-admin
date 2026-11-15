@@ -183,7 +183,10 @@ const cache = {
   deposits: null,
   attendance: null,
   salary_payments: null,
-  returns: null
+  outside_pickups: null,
+  returns: null,
+  commission_config: null,
+  commission_history: null
 };
 
 const cacheTime = {
@@ -193,7 +196,10 @@ const cacheTime = {
   deposits: 0,
   attendance: 0,
   salary_payments: 0,
-  returns: 0
+  outside_pickups: 0,
+  returns: 0,
+  commission_config: 0,
+  commission_history: 0
 };
 
 function invalidate(...nodes) {
@@ -204,7 +210,37 @@ function invalidate(...nodes) {
   cacheVersion++;
 }
 
+// commission_config is stored as { versions: { <id>: {...}, ... } }. The
+// version list is the `versions` child — never the parent node itself.
+// (A flat legacy layout, where the children are the versions, still loads.)
+function extractCommissionVersions(rawConfig) {
+  if (!rawConfig || typeof rawConfig !== 'object') return {};
+  if (rawConfig.versions && typeof rawConfig.versions === 'object') return rawConfig.versions;
+  const flat = {};
+  Object.entries(rawConfig).forEach(([key, v]) => {
+    if (v && typeof v === 'object' && v.effectiveDate && Array.isArray(v.brackets)) flat[key] = v;
+  });
+  return flat;
+}
+
+function applyCommissionConfig(rawConfig) {
+  commissionVersionsCache = normalizeVersionList(extractCommissionVersions(rawConfig));
+}
+
+// Phone commissions resolve against the loaded versions, so they must be
+// loaded whenever phone records are — not only when the Commission page is
+// opened. On a failed read the versions already in memory are kept.
+async function ensureCommissionVersions(force = false) {
+  try {
+    await getData('commission_config', force);
+  } catch (e) {
+    console.error('Commission versions load failed (keeping the ones already loaded):', e);
+  }
+}
+
 async function getData(node, force = false) {
+  if (node === 'pickups' || node === 'returns') await ensureCommissionVersions(force);
+
   const isFresh = cache[node] && (Date.now() - cacheTime[node] < CACHE_TTL);
 
   if (!force && isFresh) return cache[node];
@@ -212,6 +248,7 @@ async function getData(node, force = false) {
   const snap = await db.ref(node).once('value');
   cache[node] = snap.val() || {};
   cacheTime[node] = Date.now();
+  if (node === 'commission_config') applyCommissionConfig(cache[node]);
   return cache[node];
 }
 
@@ -407,16 +444,14 @@ async function computeLiveOverheadPerPhone(force = false, prefetched = null) {
                    : uData.createdAt ? new Date(uData.createdAt)
                    : new Date(today);
 
-    let d = new Date(joinDate);
-    while (d <= today) {
-      const dateStr = getLocalYMD(d);
-      const att = (allAttendance[uname] || {})[dateStr] || {};
+    const userAtt = allAttendance[uname] || {};
+    const joinDateStr = getLocalYMD(joinDate);
+    const todayStr = getLocalYMD(today);
 
-      if (att.status === 'present' && att.salary_counted !== false) {
-        totalOverhead += att.half_day === true ? perDay * 0.5 : perDay;
-      }
-
-      d.setDate(d.getDate() + 1);
+    for (const [dateStr, att] of Object.entries(userAtt)) {
+      if (!att || att.status !== 'present' || att.salary_counted === false) continue;
+      if (dateStr < joinDateStr || dateStr > todayStr) continue;
+      totalOverhead += att.half_day === true ? perDay * 0.5 : perDay;
     }
   }
 
@@ -448,7 +483,20 @@ async function computeLiveOverheadPerPhone(force = false, prefetched = null) {
 }
 
 // ================================================================
-// COMMISSION
+// COMMISSION — effective-date aware
+// ----------------------------------------------------------------
+// The commission policy is a list of versions stored at
+// commission_config/versions/{id}: { effectiveDate: 'YYYY-MM-DD',
+// brackets: [{ min, max, type, value }] }.
+//
+// A phone's applicable version is the latest one whose effectiveDate is
+// on or before the phone's ORIGINAL PICKUP DATE (from the pickup's
+// preserved timestamp). Phones picked up before the earliest configured
+// version fall back to the built-in default structure below — the
+// historic hardcoded brackets. All display and calculation paths resolve
+// commission through getItemCommission / calculateCommission, so the
+// effective-date rule is applied in exactly one place and can never be
+// bypassed by the latest-rate shortcut.
 // ================================================================
 const COMMISSION_BRACKETS = [
   { min: 0, max: 10000, type: 'percentage', value: 10 },
@@ -456,29 +504,339 @@ const COMMISSION_BRACKETS = [
   { min: 31001, max: Infinity, type: 'fixed', value: 2500 }
 ];
 
-function calculateCommission(purchasePrice) {
+// Built-in fallback policy: the pre-configuration structure that has
+// always been in effect, used when no configured version covers a pickup
+// date yet. Never written to the database — the app behaves exactly as
+// before until the first commission version is saved.
+const DEFAULT_COMMISSION_CONFIG = {
+  id: 'default',
+  effectiveDate: '2000-01-01',
+  brackets: COMMISSION_BRACKETS
+};
+
+// Normalized versions currently loaded from commission_config/versions.
+let commissionVersionsCache = [];
+
+// Firebase cannot store Infinity, so stored brackets use max: null for
+// the unlimited top slab. normalizeConfigVersion converts one stored
+// version back into the in-memory shape.
+function normalizeConfigVersion(raw, key) {
+  if (!raw || typeof raw !== 'object') return null;
+  const rawBrackets = Array.isArray(raw.brackets) ? raw.brackets : [];
+  const brackets = rawBrackets
+    .map(b => ({
+      min: Number(b && b.min) || 0,
+      max: (!b || b.max === null || b.max === undefined || b.max === '') ? Infinity : (Number(b.max) || 0),
+      type: (b && b.type === 'fixed') ? 'fixed' : 'percentage',
+      value: Number(b && b.value) || 0
+    }))
+    .filter(b => b.max === Infinity || b.max >= b.min);
+  return {
+    id: String(raw.id || key || ''),
+    effectiveDate: String(raw.effectiveDate || ''),
+    brackets,
+    note: raw.note ? String(raw.note) : '',
+    createdAt: Number(raw.createdAt) || 0,
+    createdBy: raw.createdBy ? String(raw.createdBy) : 'admin',
+    createdByName: raw.createdByName ? String(raw.createdByName) : 'Admin'
+  };
+}
+
+function sortCommissionVersions(versions) {
+  return (versions || []).slice().sort((a, b) =>
+    String(a.effectiveDate).localeCompare(String(b.effectiveDate)) ||
+    (a.createdAt || 0) - (b.createdAt || 0));
+}
+
+function normalizeVersionList(raw) {
+  return sortCommissionVersions(
+    Object.entries(raw || {})
+      .map(([key, v]) => normalizeConfigVersion(v, key))
+      .filter(Boolean)
+      .filter(v => v.brackets.length > 0)
+  );
+}
+
+// The applicable version for a pickup date: the latest one with
+// effectiveDate <= that date (createdAt breaks same-day ties), falling
+// back to the built-in default when none covers the date.
+function getConfigForDate(versions, pickupYMD) {
+  const list = sortCommissionVersions(versions || []);
+  const ymd = String(pickupYMD || '');
+  let match = null;
+  for (const v of list) {
+    if (v.effectiveDate && v.effectiveDate <= ymd) match = v;
+  }
+  return match || DEFAULT_COMMISSION_CONFIG;
+}
+
+// A phone's original pickup date, derived from its preserved pickup
+// timestamp with the same getLocalYMD convention the rest of the app
+// uses for order dates.
+// Today's calendar date in IST (the app's business timezone).
+function getTodayIST() {
+  const ist = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
+  return ist.getUTCFullYear() + '-' + String(ist.getUTCMonth() + 1).padStart(2, '0') + '-' + String(ist.getUTCDate()).padStart(2, '0');
+}
+
+// Returns null when the record has no valid pickup date. It NEVER falls back
+// to today's date or any other guess — callers treat null as "Needs Review".
+// The calendar day is taken in IST (the app's business timezone).
+function getPickupDateYMD(item) {
+  if (!item || typeof item !== 'object') return null;
+  if (item.pickupDate && /^\d{4}-\d{2}-\d{2}$/.test(String(item.pickupDate))) {
+    return String(item.pickupDate);
+  }
+  let ts = item.timestamp;
+  if (typeof ts === 'string' && /^\d{10,}$/.test(ts.trim())) ts = Number(ts);
+  if (ts === undefined || ts === null || ts === '' || ts === 0) return null;
+  const d = new Date(ts);
+  const ms = d.getTime();
+  if (isNaN(ms) || ms <= 0 || d.getUTCFullYear() < 2000) return null;
+  const ist = new Date(ms + 5.5 * 60 * 60 * 1000);
+  return ist.getUTCFullYear() + '-' + String(ist.getUTCMonth() + 1).padStart(2, '0') + '-' + String(ist.getUTCDate()).padStart(2, '0');
+}
+
+// Rate info for display: the bracket that matches price in this config.
+// percentage → { percent: 10, label: '10%' } · fixed → { percent: null, label: '₹2,500 flat' }
+// The one place that decides which slab a purchase price falls in. A price
+// with paise (e.g. 10,000.50) that lands in the 1-rupee gap between two
+// whole-rupee slabs belongs to the upper slab; wider gaps stay uncovered.
+function findCommissionBracket(config, price) {
+  const maxOf = b => (b.max === null || b.max === undefined) ? Infinity : b.max;
+  const list = ((config && config.brackets) || COMMISSION_BRACKETS)
+    .slice().sort((a, b) => (Number(a.min) || 0) - (Number(b.min) || 0));
+  for (let i = 0; i < list.length; i++) {
+    const b = list[i];
+    if (price >= b.min && price <= maxOf(b)) return b;
+    const prev = list[i - 1];
+    if (prev && price > maxOf(prev) && price < b.min && (b.min - maxOf(prev)) <= 1) return b;
+  }
+  return null;
+}
+
+function rateInfoFor(config, price) {
+  const bracket = findCommissionBracket(config, Number(price) || 0);
+  if (!bracket) return { percent: null, label: '0%' };
+  if (bracket.type === 'percentage') return { percent: Number(bracket.value), label: bracket.value + '%' };
+  return { percent: null, label: formatINR(bracket.value) + ' flat' };
+}
+
+// purchasePrice + optional config. Callers that know the phone resolve
+// the config from the phone's original pickup date (getItemCommission
+// below); a bare call keeps the built-in default structure.
+function calculateCommission(purchasePrice, config) {
   if (!purchasePrice || purchasePrice <= 0) return 0;
 
-  for (const bracket of COMMISSION_BRACKETS) {
-    if (purchasePrice >= bracket.min && purchasePrice <= bracket.max) {
-      if (bracket.type === 'percentage') {
-        return Math.round((purchasePrice * bracket.value) / 100);
-      }
-      return bracket.value;
-    }
-  }
-
-  return 0;
+  const bracket = findCommissionBracket(config, purchasePrice);
+  if (!bracket) return 0;
+  if (bracket.type === 'percentage') return Math.round((purchasePrice * bracket.value) / 100);
+  return bracket.value;
 }
 
 // Resolve commission consistently. Outside pickups always have ₹0 commission,
 // including legacy Firebase records that still contain a previous commission.
-function getItemCommission(item, fallbackPrice) {
+// The computed fallback rate follows the effective-date rules — the config
+// that applies to THIS phone's original pickup date, never blindly the
+// latest configured rate.
+function hasStoredCommission(item) {
+  return !!item && item.commission !== undefined && item.commission !== null && Number.isFinite(Number(item.commission));
+}
+
+// Phone records whose commission is meaningful: live inventory / sold /
+// returned pickups (and held ones that were pickups). Rejected and pending
+// orders carry no commission.
+function commissionApplies(item) {
+  if (!item) return false;
+  return item.status === 'pickup' || (item.status === 'on_hold' && item.previous_status === 'pickup');
+}
+
+function pickupDateMissing(item) {
+  return !isOutsidePickupItem(item) && !getPickupDateYMD(item);
+}
+
+// True when this record's commission cannot be determined because the
+// original pickup date is missing/invalid. Such a record is never given a
+// guessed commission version.
+function commissionNeedsReview(item) {
+  return commissionApplies(item) && pickupDateMissing(item);
+}
+
+const NEEDS_REVIEW_BADGE_HTML = '<span class="text-[10px] font-bold text-red-600 bg-red-50 border border-red-200 rounded px-1.5 py-0.5" data-testid="needs-review-badge" title="Original pickup date is missing or invalid">Needs Review</span>';
+
+// Commission cell: the amount, plus a small "Needs Review" flag when the
+// pickup date is missing. With no date and no stored amount only the flag shows.
+function commissionDisplayHtml(item, commission) {
+  if (!commissionNeedsReview(item)) return formatINR(commission);
+  return hasStoredCommission(item) ? (formatINR(commission) + ' ' + NEEDS_REVIEW_BADGE_HTML) : NEEDS_REVIEW_BADGE_HTML;
+}
+
+// Purchase price, the commission actually applicable to this phone, and their
+// total — all taken from the phone's own record (pickup date + amount slab).
+// commission/total are null when not applicable or not determinable.
+function getPhoneFinancials(item, purchaseOverride) {
+  const purchase = Number(purchaseOverride !== undefined ? purchaseOverride : (item && item.value)) || 0;
+  if (!commissionApplies(item)) return { purchase, commission: null, total: null, needsReview: false };
+  if (commissionNeedsReview(item) && !hasStoredCommission(item)) return { purchase, commission: null, total: null, needsReview: true };
+  const commission = getItemCommission(item, purchase);
+  return { purchase, commission, total: purchase + commission, needsReview: commissionNeedsReview(item) };
+}
+
+// `versions` defaults to the loaded cache; the recalculation planner passes
+// the version list that was in force BEFORE the change being previewed.
+function getItemCommission(item, fallbackPrice, versions) {
   if (!item || isOutsidePickupItem(item)) return 0;
-  const stored = Number(item.commission);
-  if (item.commission !== undefined && item.commission !== null && Number.isFinite(stored)) return stored;
+  if (hasStoredCommission(item)) return Number(item.commission);
+  const pickupYMD = getPickupDateYMD(item);
+  if (!pickupYMD) return 0;   // no original pickup date → no guessed commission version
   const price = fallbackPrice !== undefined ? fallbackPrice : item.value;
-  return calculateCommission(Number(price) || 0);
+  return calculateCommission(Number(price) || 0, getConfigForDate(versions || commissionVersionsCache, pickupYMD));
+}
+
+// ----------------------------------------------------------------
+// RECALCULATION PLANNER — pure computation, no writes
+//
+// Works out which existing phone records a commission version change
+// affects. `oldVersions` is the version list as currently stored (the
+// policy in force before the change), `candidate` is the version being
+// saved. A record is affected when the commission resolved for its
+// ORIGINAL PICKUP DATE differs between the two policies. Outside
+// pickups are never touched (₹0 preserved by the existing rule), and
+// exchange-sale artifacts (commission deliberately ₹0) are skipped.
+// ----------------------------------------------------------------
+const CANDIDATE_VERSION_ID = '__candidate__';
+
+function planCommissionRecalc(oldVersions, candidate, pickups, returnsMap) {
+  const changes = [];
+  const counts = { affected: 0, unsold: 0, sold: 0, returned: 0, outside: 0, unchanged: 0, skipped: 0, needsReview: 0, beforeEffective: 0, futureDated: 0, superseded: 0 };
+  const todayYMD = getTodayIST();
+  // The candidate is the newest version: stamp it so it wins same-day ties
+  // against an already-saved version with the same effective date.
+  const merged = sortCommissionVersions((oldVersions || []).concat([Object.assign({ createdAt: Date.now(), id: CANDIDATE_VERSION_ID }, candidate)]));
+
+  Object.entries(pickups || {}).forEach(([id, item]) => {
+    if (!item || typeof item !== 'object') { counts.skipped++; return; }
+    if ((item.status || '') !== 'pickup') { counts.skipped++; return; }   // rejected / reschedule / on-hold carry no commission
+
+    if (isOutsidePickupItem(item)) { counts.outside++; return; }          // ₹0 by existing rule — untouched
+
+    // Exchange-sale artifacts are booked at ₹0 on purpose; a slab rule
+    // must never overwrite them
+    if (item.sold === true && (item.soldVia === 'exchange' || item.exchangeForReturnId || Number(item.salePrice) === 0)) {
+      counts.skipped++;
+      return;
+    }
+
+    const value = Number(item.value) || 0;
+    const pickupDate = getPickupDateYMD(item);
+    // Missing/invalid pickup date: leave the record untouched for review
+    if (!pickupDate) { counts.needsReview++; return; }
+
+    // The effective date is a STARTING date. Nothing picked up before it is
+    // ever touched, and only pickups up to today are in range.
+    if (pickupDate < candidate.effectiveDate) { counts.beforeEffective++; return; }
+    if (pickupDate > todayYMD) { counts.futureDated++; return; }
+
+    const oldConfig = getConfigForDate(oldVersions, pickupDate);
+    const newConfig = getConfigForDate(merged, pickupDate);
+    // A later saved structure already governs this pickup — the candidate doesn't apply to it
+    if (newConfig.id !== CANDIDATE_VERSION_ID) { counts.superseded++; return; }
+    let previousCommission = getItemCommission(item, value, oldVersions);
+    // A returned phone's booked commission lives on its return record
+    if (item.returned === true && item.returnId) {
+      const bookedRet = (returnsMap || {})[item.returnId];
+      if (bookedRet && bookedRet.originalCommission !== undefined && bookedRet.originalCommission !== null) {
+        previousCommission = Number(bookedRet.originalCommission) || 0;
+      }
+    }
+    const newCommission = calculateCommission(value, newConfig);
+
+    if (previousCommission === newCommission) { counts.unchanged++; return; }
+
+    const recordStatus = item.returned === true ? 'returned' : (item.sold === true ? 'sold' : 'unsold');
+    const prevRate = rateInfoFor(oldConfig, value);
+    const newRate = rateInfoFor(newConfig, value);
+
+    const change = {
+      pickupId: id,
+      orderId: item.orderId || id,
+      model: item.phoneModel || '—',
+      imei: item.imei || '',
+      recordStatus,
+      pickupDate,
+      effectiveDate: newConfig.effectiveDate,
+      previousPercent: prevRate.percent,
+      newPercent: newRate.percent,
+      previousRateLabel: prevRate.label,
+      newRateLabel: newRate.label,
+      previousCommission,
+      newCommission,
+      // an unsold phone normally resolves its commission live; if the record
+      // carries a stored amount it must be rewritten as well
+      storedOnRecord: recordStatus === 'unsold' && hasStoredCommission(item)
+    };
+
+    if (recordStatus === 'sold') {
+      // Recompute the sale's profit snapshots from the new commission,
+      // preserving the overhead this sale was already charged
+      const salePrice = Number(item.salePrice) || 0;
+      const oldGross = Number(item.grossProfit);
+      const oldFinal = Number(item.finalNetProfit);
+      const overhead = (Number.isFinite(oldGross) && Number.isFinite(oldFinal)) ? (oldGross - oldFinal) : (Number(overheadPerPhone) || 0);
+      const newGross = salePrice - value - newCommission;
+
+      change.previousGrossProfit = Number.isFinite(oldGross) ? oldGross : null;
+      change.previousFinalNetProfit = Number.isFinite(oldFinal) ? oldFinal : null;
+      change.newGrossProfit = newGross;
+      change.newFinalNetProfit = newGross - overhead;
+
+      // Keep the active sale-history entry in sync (mirrors what an admin
+      // sale edit writes); returned/reverted entries stay as booked
+      if (Array.isArray(item.saleHistory)) {
+        change.newSaleHistory = item.saleHistory.map(entry => (entry && entry.status === 'active')
+          ? Object.assign({}, entry, { commission: newCommission, grossProfit: newGross, finalNetProfit: newGross - overhead })
+          : entry);
+      }
+    }
+
+    if (recordStatus === 'returned') {
+      // Returned phones keep their stored return records — rewrite the
+      // original-sale financials there so the Returns page, return
+      // history and the detail modal all agree
+      const ret = item.returnId ? ((returnsMap || {})[item.returnId] || null) : null;
+      const salePrice = Number((ret && ret.originalSalePrice !== undefined && ret.originalSalePrice !== null) ? ret.originalSalePrice : item.lastSalePrice) || 0;
+      const oldGross = ret ? Number(ret.originalGrossProfit) : NaN;
+      const oldFinal = ret ? Number(ret.originalFinalNetProfit) : NaN;
+      const overhead = (Number.isFinite(oldGross) && Number.isFinite(oldFinal)) ? (oldGross - oldFinal) : (Number(overheadPerPhone) || 0);
+      const newGross = salePrice - value - newCommission;
+
+      change.returnId = item.returnId || null;
+      change.previousCommission = (ret && ret.originalCommission !== undefined && ret.originalCommission !== null)
+        ? (Number(ret.originalCommission) || 0)
+        : previousCommission;
+      change.previousGrossProfit = Number.isFinite(oldGross) ? oldGross : null;
+      change.previousFinalNetProfit = Number.isFinite(oldFinal) ? oldFinal : null;
+      change.newReturnOriginalCommission = newCommission;
+      change.newReturnOriginalGrossProfit = newGross;
+      change.newReturnOriginalFinalNetProfit = newGross - overhead;
+
+      if (Array.isArray(item.returnHistory)) {
+        change.newReturnHistory = item.returnHistory.map(entry => (entry && entry.returnId === item.returnId && entry.status === 'active')
+          ? Object.assign({}, entry, { commissionAtReturn: newCommission, grossProfitAtReturn: newGross, finalNetProfitAtReturn: newGross - overhead })
+          : entry);
+      }
+    }
+
+    counts[recordStatus]++;
+    counts.affected++;
+    changes.push(change);
+  });
+
+  changes.sort((a, b) =>
+    String(a.pickupDate).localeCompare(String(b.pickupDate)) ||
+    String(a.orderId).localeCompare(String(b.orderId)));
+
+  return { changes, counts };
 }
 
 // ================================================================
@@ -992,6 +1350,7 @@ function refreshCurrentPage(force = false) {
   else if (currentPageView === 'salary') loadSalaryData(force);
   else if (currentPageView === 'agents') loadAgents(force);
   else if (currentPageView === 'outside-pickups') loadOutsidePickups(force);
+  else if (currentPageView === 'commission') loadCommissionPage(force);
 }
 
 // ================================================================
@@ -1003,11 +1362,11 @@ async function ensureOutsidePickupCommissionsZero(pickups) {
   if (outsidePickupZeroingPromise) return outsidePickupZeroingPromise;
   outsidePickupZeroingPromise = (async () => {
     try {
-      const [outsideSnap, returnsSnap] = await Promise.all([
-        db.ref('outside_pickups').once('value'),
-        db.ref('returns').once('value')
+      const [outsideData, returnsData] = await Promise.all([
+        getData('outside_pickups', false),
+        getData('returns', false)
       ]);
-      const outsideIds = new Set(Object.keys(outsideSnap.val() || {}));
+      const outsideIds = new Set(Object.keys(outsideData || {}));
       knownOutsidePickupIds = outsideIds;
       const updates = {};
       Object.entries(pickups || {}).forEach(([id, item]) => {
@@ -1356,9 +1715,83 @@ function clearOrderSearch() {
   applyOrderFilter(currentOrderFilter);
 }
 
+function formatOrderDateDisplay(item) {
+  if (!item || typeof item !== 'object') return '—';
+
+  let ymd = getPickupDateYMD(item);
+  if (!ymd && item.date && /^\d{4}-\d{2}-\d{2}$/.test(String(item.date).trim())) {
+    ymd = String(item.date).trim();
+  }
+
+  const months = [
+    'January', 'February', 'March', 'April', 'May', 'June',
+    'July', 'August', 'September', 'October', 'November', 'December'
+  ];
+
+  if (ymd && /^\d{4}-\d{2}-\d{2}$/.test(ymd)) {
+    const parts = ymd.split('-');
+    const year = parts[0];
+    const monthIdx = parseInt(parts[1], 10) - 1;
+    const day = parseInt(parts[2], 10);
+    if (monthIdx >= 0 && monthIdx < 12 && !isNaN(day)) {
+      return `${day} ${months[monthIdx]} ${year}`;
+    }
+  }
+
+  let ts = item.timestamp;
+  if (typeof ts === 'string' && /^\d{10,}$/.test(ts.trim())) ts = Number(ts);
+  if (ts) {
+    const d = new Date(ts);
+    if (!isNaN(d.getTime()) && d.getFullYear() >= 2000) {
+      return `${d.getDate()} ${months[d.getMonth()]} ${d.getFullYear()}`;
+    }
+  }
+
+  return item.timestampIST ? String(item.timestampIST).split(',')[0] : '—';
+}
+
+function updateOrdersSummary() {
+  const countEl = $('ordersSummaryTotalCount');
+  if (!countEl) return;
+
+  const total = filteredOrders.length;
+  let purchaseTotal = 0;
+  let commissionTotal = 0;
+  let soldCount = 0;
+  let inStockCount = 0;
+
+  filteredOrders.forEach(item => {
+    const val = Number(item.value) || 0;
+    purchaseTotal += val;
+    if (commissionApplies(item)) {
+      commissionTotal += getItemCommission(item, val);
+    }
+    if (item.sold) soldCount++;
+    else if (item.status === 'pickup') inStockCount++;
+  });
+
+  const avgPurchase = total > 0 ? Math.round(purchaseTotal / total) : 0;
+  const appliedPct = total > 0 ? Math.round((soldCount / total) * 100) : 0;
+  const remainingPct = Math.max(0, 100 - appliedPct);
+
+  setText('ordersSummaryTotalCount', total);
+  setText('ordersSummarySubtext', `${(currentOrderFilter || 'all').toUpperCase()} filter`);
+  setText('ordersSummaryPurchaseTotal', formatINR(purchaseTotal));
+  setText('ordersSummaryAvgPurchase', `Avg: ${formatINR(avgPurchase)}`);
+  setText('ordersSummaryCommissionTotal', formatINR(commissionTotal));
+  setText('ordersSummaryAppliedPercent', `${appliedPct}%`);
+  setText('ordersSummaryRemainingPercent', `${remainingPct}%`);
+  setText('ordersSummaryStockStatus', `${soldCount} sold · ${inStockCount} in stock`);
+
+  const bar = $('ordersSummaryProgressBar');
+  if (bar) bar.style.width = `${appliedPct}%`;
+}
+
 function renderOrdersTable() {
   const tbody = $('ordersTableBody');
   if (!tbody) return;
+
+  updateOrdersSummary();
 
   const total = filteredOrders.length;
   const totalPages = Math.ceil(total / pageSize) || 1;
@@ -1378,7 +1811,7 @@ function renderOrdersTable() {
   if (nextBtn) nextBtn.disabled = currentPage >= totalPages;
 
   if (!pageItems.length) {
-    tbody.innerHTML = `<tr><td colspan="9"><div class="empty-state"><i data-lucide="inbox"></i><p class="text-sm font-medium">No orders match</p></div></td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="10"><div class="empty-state"><i data-lucide="inbox"></i><p class="text-sm font-medium">No orders match</p></div></td></tr>`;
     refreshIcons();
     return;
   }
@@ -1387,22 +1820,41 @@ function renderOrdersTable() {
 
   pageItems.forEach((item, idx) => {
     const num = start + idx + 1;
+    const orderDate = formatOrderDateDisplay(item);
+    const purchase = Number(item.value) || 0;
+    const commission = commissionApplies(item) ? getItemCommission(item, purchase) : null;
+    const commHtml = commission !== null ? commissionDisplayHtml(item, commission) : '—';
 
     html += `
-      <tr class="order-row border-b border-gray-50">
+      <tr class="order-row border-b border-gray-50 hover:bg-slate-50/70 transition-colors">
         <td class="py-3 px-4 text-gray-400 font-mono text-xs">${num}</td>
-        <td class="py-3 px-4 font-mono font-bold text-gray-800 text-sm">${item.orderId || item.id}</td>
+        <td class="py-3 px-4">
+          <div class="font-mono font-bold text-gray-800 text-sm tracking-tight">${esc(item.orderId || item.id)}</div>
+          <div class="text-[11px] font-medium text-gray-500 mt-0.5 flex items-center gap-1">
+            <i data-lucide="calendar" class="w-3 h-3 text-indigo-400"></i>
+            <span>${orderDate}</span>
+          </div>
+          <div class="sm:hidden text-xs text-gray-600 mt-1 flex flex-wrap gap-2 items-center">
+            <span class="font-medium text-gray-700">${esc(item.phoneModel || '—')}</span>
+            <span class="text-gray-300">•</span>
+            <span class="font-bold text-gray-800">${item.value !== undefined && item.value !== null ? formatINR(item.value) : '—'}</span>
+            ${commission !== null ? `<span class="text-amber-700 bg-amber-50 border border-amber-200 px-1.5 py-0.2 rounded text-[10px] font-semibold">Comm: ${formatINR(commission)}</span>` : ''}
+          </div>
+        </td>
         <td class="py-3 px-4"><span class="badge-status ${getStatusClass(item)}">${getStatusDisplay(item)}</span></td>
-        <td class="py-3 px-4 hidden sm:table-cell text-gray-600 text-sm">${item.phoneModel || '—'}</td>
-        <td class="py-3 px-4 hidden md:table-cell font-mono text-xs text-gray-500">${item.imei || '—'}</td>
-        <td class="py-3 px-4 hidden lg:table-cell font-bold text-gray-700">${item.value !== undefined && item.value !== null ? formatINR(item.value) : '—'}</td>
-        <td class="py-3 px-4 hidden xl:table-cell text-gray-600 text-sm">${item.customerName || '—'}</td>
-        <td class="py-3 px-4 hidden sm:table-cell text-gray-500 text-sm">${item.agent || '—'}</td>
+        <td class="py-3 px-4 hidden sm:table-cell text-gray-700 font-medium text-sm">${esc(item.phoneModel || '—')}</td>
+        <td class="py-3 px-4 hidden md:table-cell font-mono text-xs text-gray-500">${esc(item.imei || '—')}</td>
+        <td class="py-3 px-4 hidden lg:table-cell font-bold text-gray-800">${item.value !== undefined && item.value !== null ? formatINR(item.value) : '—'}</td>
+        <td class="py-3 px-4 hidden md:table-cell font-semibold text-amber-700 text-sm">
+          <span class="commission-badge bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-lg inline-block text-xs">${commHtml}</span>
+        </td>
+        <td class="py-3 px-4 hidden xl:table-cell text-gray-600 text-sm">${esc(item.customerName || '—')}</td>
+        <td class="py-3 px-4 hidden sm:table-cell text-gray-500 text-sm">${esc(item.agent || '—')}</td>
         <td class="py-3 px-4">
           <div class="flex items-center gap-1.5">
-            <button onclick="viewOrder('${item.id}')" class="btn-action view"><i data-lucide="eye"></i></button>
-            ${!item.sold && item.status === 'pickup' ? `<button onclick="openSellModalFromOrders('${item.id}')" class="btn-action sell"><i data-lucide="badge-dollar-sign"></i></button>` : ''}
-            <button onclick="deleteOrder('${item.id}')" class="btn-action delete"><i data-lucide="trash-2"></i></button>
+            <button onclick="viewOrder('${esc(item.id)}')" class="btn-action view" title="View details"><i data-lucide="eye"></i></button>
+            ${!item.sold && item.status === 'pickup' ? `<button onclick="openSellModalFromOrders('${esc(item.id)}')" class="btn-action sell" title="Sell item"><i data-lucide="badge-dollar-sign"></i></button>` : ''}
+            <button onclick="deleteOrder('${esc(item.id)}')" class="btn-action delete" title="Delete order"><i data-lucide="trash-2"></i></button>
           </div>
         </td>
       </tr>
@@ -1757,7 +2209,7 @@ function applyInventorySearch() {
   const sorters = {
     price_desc: (a, b) => (Number(b.value) || 0) - (Number(a.value) || 0),
     price_asc:  (a, b) => (Number(a.value) || 0) - (Number(a.value) || 0),
-    comm_desc:  (a, b) => calculateCommission(b.value || 0) - calculateCommission(a.value || 0),
+    comm_desc:  (a, b) => getItemCommission(b) - getItemCommission(a),
     oldest:     (a, b) => (toMs(a.timestamp) || BIG) - (toMs(b.timestamp) || BIG),
     newest:     (a, b) => (toMs(b.timestamp) || 0) - (toMs(a.timestamp) || 0)
   };
@@ -1816,7 +2268,7 @@ function renderInventoryTable() {
         </td>
         <td class="py-3 px-4 hidden md:table-cell font-mono text-xs text-gray-500">${item.imei || '—'}</td>
         <td class="py-3 px-4 font-bold text-gray-700">${formatINR(item.value || 0)}</td>
-        <td class="py-3 px-4"><span class="commission-col">${formatINR(commission)}</span></td>
+        <td class="py-3 px-4"><span class="commission-col">${commissionDisplayHtml(item, commission)}</span></td>
         <td class="py-3 px-4 hidden lg:table-cell text-gray-600 text-sm">${item.customerName || '—'}</td>
         <td class="py-3 px-4">
           <button onclick="openSellModal('${item.id}')" class="btn-action sell"><i data-lucide="badge-dollar-sign"></i> Sell</button>
@@ -1906,6 +2358,7 @@ function applySalesFilters() {
   if (dateTo) filtered = filtered.filter(item => (item.saleDate || '') <= dateTo);
 
   filteredSales = filtered;
+  salesCurrentPage = 1;
   renderSalesTable();
   updateSalesSummary();
 }
@@ -1915,6 +2368,7 @@ function clearSalesFilters() {
   setVal('salesDateFrom', '');
   setVal('salesDateTo', '');
   salesTypeFilter = 'all';
+  salesCurrentPage = 1;
   document.querySelectorAll('[data-sales-type-filter]').forEach(button => {
     button.classList.toggle('active', button.dataset.salesTypeFilter === 'all');
   });
@@ -1948,11 +2402,46 @@ function updateSalesSummary() {
   setText('salesOverheadPerPhone', formatINR(overheadPerPhone));
 }
 
+let salesCurrentPage = 1;
+const salesPageSize = 25;
+
+function prevSalesPage() {
+  if (salesCurrentPage > 1) {
+    salesCurrentPage--;
+    renderSalesTable();
+  }
+}
+
+function nextSalesPage() {
+  const total = filteredSales.length;
+  const totalPages = Math.ceil(total / salesPageSize) || 1;
+  if (salesCurrentPage < totalPages) {
+    salesCurrentPage++;
+    renderSalesTable();
+  }
+}
 function renderSalesTable() {
   const tbody = $('salesTableBody');
   if (!tbody) return;
 
-  if (!filteredSales.length) {
+  const total = filteredSales.length;
+  const totalPages = Math.ceil(total / salesPageSize) || 1;
+  if (salesCurrentPage > totalPages) salesCurrentPage = totalPages;
+
+  const start = (salesCurrentPage - 1) * salesPageSize;
+  const end = Math.min(start + salesPageSize, total);
+  const pageItems = filteredSales.slice(start, end);
+
+  setText('salesCountDisplay', total + ' sales');
+  setText('salesPageInfo', `${salesCurrentPage} / ${totalPages}`);
+
+  const prevBtn = $('prevSalesPageBtn');
+  const nextBtn = $('nextSalesPageBtn');
+
+  if (prevBtn) prevBtn.disabled = salesCurrentPage <= 1;
+  if (nextBtn) nextBtn.disabled = salesCurrentPage >= totalPages;
+
+  if (!pageItems.length) {
     tbody.innerHTML = `<tr><td colspan="13"><div class="empty-state"><i data-lucide="inbox"></i><p class="text-sm font-medium">No sales found</p></div></td></tr>`;
     refreshIcons();
     return;
@@ -1960,31 +2449,30 @@ function renderSalesTable() {
 
   let html = '';
 
-  filteredSales.forEach((item, idx) => {
+  pageItems.forEach((item, idx) => {
     const purchase = item.value || 0;
     const commission = getItemCommission(item, purchase);
     const grossProfit = item.grossProfit !== undefined ? item.grossProfit : (item.salePrice - commission - purchase);
     const hasStoredFinal = item.finalNetProfit !== undefined && item.finalNetProfit !== null;
     const finalProfit = hasStoredFinal ? Number(item.finalNetProfit) : (grossProfit - overheadPerPhone);
-    // Show the overhead this sale was charged, so each row reads Gross − Overhead = Final
     const rowOverhead = hasStoredFinal ? (grossProfit - finalProfit) : overheadPerPhone;
     const profitClass = finalProfit >= 0 ? 'profit-green' : 'profit-red';
 
     html += `
-      <tr class="order-row border-b border-gray-50">
-        <td class="py-3 px-4 text-gray-400 font-mono text-xs">${idx + 1}</td>
-        <td class="py-3 px-4 font-mono font-bold text-gray-800 text-sm">${item.orderId || item.id}</td>
-        <td class="py-3 px-4 text-gray-600 text-sm">${item.phoneModel || '—'}</td>
-        <td class="py-3 px-4 hidden md:table-cell font-mono text-xs text-gray-500">${item.imei || '—'}</td>
+      <tr class="order-row border-b border-gray-50 hover:bg-slate-50/70 transition-colors">
+        <td class="py-3 px-4 text-gray-400 font-mono text-xs">${start + idx + 1}</td>
+        <td class="py-3 px-4 font-mono font-bold text-gray-800 text-sm">${esc(item.orderId || item.id)}</td>
+        <td class="py-3 px-4 text-gray-600 text-sm">${esc(item.phoneModel || '—')}</td>
+        <td class="py-3 px-4 hidden md:table-cell font-mono text-xs text-gray-500">${esc(item.imei || '—')}</td>
         <td class="py-3 px-4 text-gray-600">${formatINR(purchase)}</td>
         <td class="py-3 px-4 font-bold text-gray-800">${formatINR(item.salePrice || 0)}</td>
-        <td class="py-3 px-4"><span class="commission-badge">${formatINR(commission)}</span></td>
+        <td class="py-3 px-4"><span class="commission-badge">${commissionDisplayHtml(item, commission)}</span></td>
         <td class="py-3 px-4 font-bold text-indigo-600">${formatINR(grossProfit)}</td>
         <td class="py-3 px-4 text-amber-600 font-semibold">${formatINR(rowOverhead)}</td>
         <td class="py-3 px-4 font-bold ${profitClass}">${formatINR(finalProfit)}</td>
-        <td class="py-3 px-4 hidden lg:table-cell text-gray-600 text-sm">${item.buyerName || '—'}</td>
-        <td class="py-3 px-4 text-xs text-gray-500">${item.saleDate || item.timestampIST || '—'} (${item.agent || '—'})</td>
-        <td class="py-3 px-4"><button onclick="viewOrder('${item.id}')" class="btn-action view"><i data-lucide="eye"></i></button></td>
+        <td class="py-3 px-4 hidden lg:table-cell text-gray-600 text-sm">${esc(item.buyerName || '—')}</td>
+        <td class="py-3 px-4 text-xs text-gray-500">${esc(item.saleDate || item.timestampIST || '—')} (${esc(item.agent || '—')})</td>
+        <td class="py-3 px-4"><button onclick="viewOrder('${esc(item.id)}')" class="btn-action view" title="View details"><i data-lucide="eye"></i></button></td>
       </tr>
     `;
   });
@@ -2182,84 +2670,51 @@ async function confirmSell() {
   try {
     const saleTimestamp = new Date().toISOString();
     const saleId = 'sale_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
-    let abortReason = '';
-    let effectiveFinalProfit = finalProfit;
 
-    // Transaction: the order must still exist and still be sellable. A plain
-    // update() here used to recreate a deleted order as a phantom sold record.
-    const tx = await db.ref('pickups/' + sellOrderData.id).transaction(current => {
-      if (!current) { abortReason = 'missing'; return; }
-      if (current.sold === true) { abortReason = 'sold'; return; }
-      if (current.status !== 'pickup') { abortReason = 'status'; return; }
+    // Keep NEW's append-only saleHistory so revert/return/detail views keep working
+    const prevHist = Array.isArray(sellOrderData.saleHistory) ? sellOrderData.saleHistory.slice() : [];
+    const saleHistory = prevHist.concat([{
+      saleId,
+      salePrice,
+      commission,
+      grossProfit,
+      finalNetProfit: finalProfit,
+      buyerName,
+      buyerContact: buyerContact || '',
+      saleDate,
+      saleTimestamp,
+      soldVia: 'admin',
+      status: 'active',
+      returnedVia: null,
+      revertedAt: null,
+      createdAt: Date.now()
+    }]);
 
-      const freshPurchase = Number(current.value) || 0;
-      const freshCommission = getItemCommission(current, freshPurchase);
-      const freshGross = salePrice - freshPurchase - freshCommission;
-      const freshFinal = freshGross - overheadPerPhone;
-      effectiveFinalProfit = freshFinal;
-
-      const prevHist = Array.isArray(current.saleHistory) ? current.saleHistory.slice() : [];
-      const saleHistory = prevHist.concat([{
-        saleId,
-        salePrice,
-        commission: freshCommission,
-        grossProfit: freshGross,
-        finalNetProfit: freshFinal,
-        buyerName,
-        buyerContact: buyerContact || '',
-        saleDate,
-        saleTimestamp,
-        soldVia: 'admin',
-        status: 'active',
-        returnedVia: null,
-        revertedAt: null,
-        createdAt: Date.now()
-      }]);
-
-      return {
-        ...current,
-        sold: true,
-        salePrice,
-        commission: freshCommission,
-        grossProfit: freshGross,
-        finalNetProfit: freshFinal,
-        buyerName,
-        buyerContact: buyerContact || '',
-        saleDate,
-        saleTimestamp,
-        salesBy: 'admin',
-        salesByName: 'Admin',
-        // A re-sale clears any prior return/exchange state, otherwise the phone
-        // stays phantom-sold (sold:true + returned:true) and can never be returned again
-        returned: false,
-        returnId: null,
-        returnDate: null,
-        soldVia: null,
-        exchangeForReturnId: null,
-        exchangeForOrderId: null,
-        saleHistory
-      };
+    await db.ref('pickups/' + sellOrderData.id).update({
+      sold: true,
+      salePrice,
+      commission,
+      grossProfit,
+      finalNetProfit: finalProfit,
+      buyerName,
+      buyerContact: buyerContact || '',
+      saleDate,
+      saleTimestamp,
+      salesBy: 'admin',
+      salesByName: 'Admin',
+      // A re-sale clears any prior return/exchange state, otherwise the phone
+      // stays phantom-sold (sold:true + returned:true) and can never be returned again
+      returned: false,
+      returnId: null,
+      returnDate: null,
+      soldVia: null,
+      exchangeForReturnId: null,
+      exchangeForOrderId: null,
+      saleHistory
     });
 
-    if (!tx.committed) {
-      if (abortReason === 'missing') {
-        showToast('This order no longer exists. Refresh the list.', 'error');
-      } else if (abortReason === 'sold') {
-        showToast('This order was already sold. Refresh the list.', 'error');
-      } else {
-        showToast('This order is not available for sale', 'error');
-      }
-      closeSellModal();
-      await Promise.allSettled([
-        loadInventory(true),
-        loadSales(true),
-        loadDashboard(true)
-      ]);
-      return;
-    }
-
     invalidate('pickups');
-    showToast(`✅ Sold! Final Net Profit: ${formatINR(effectiveFinalProfit)}`, 'success');
+    showToast(`✅ Sold! Final Net Profit: ${formatINR(finalProfit)}`, 'success');
 
     closeSellModal();
 
@@ -2341,7 +2796,8 @@ async function viewOrder(orderId) {
       item.profit = netRevenue - purchase;
     }
 
-    item.commission = commission;
+    // Never stamp a guessed commission onto a record that has no pickup date
+    if (!commissionNeedsReview(item)) item.commission = commission;
     editData = { ...item, id: orderId };
 
     renderDetailView(item);
@@ -2402,6 +2858,10 @@ async function renderDetailView(item) {
       finalProfitClass = finalProfit >= 0 ? 'green' : 'red';
     }
 
+    const fin = getPhoneFinancials(item);
+    const finCommissionHtml = fin.commission !== null ? formatINR(fin.commission) : (fin.needsReview ? NEEDS_REVIEW_BADGE_HTML : '—');
+    const finTotalHtml = fin.total !== null ? formatINR(fin.total) : '—';
+
     let saleHtml = '';
 
     if (item.sold) {
@@ -2426,24 +2886,88 @@ async function renderDetailView(item) {
       `;
     }
 
+        const purchaseVal = Number(item.value) || 0;
+    const commVal = (fin.commission !== null && fin.commission !== undefined) ? Number(fin.commission) : 0;
+    const totalVal = (fin.total !== null && fin.total !== undefined) ? Number(fin.total) : purchaseVal;
+
+    let appliedPercent = 0;
+    let rateLabel = '0%';
+    if (purchaseVal > 0 && commVal > 0) {
+      appliedPercent = Math.min(100, Math.round((commVal / purchaseVal) * 100));
+      rateLabel = appliedPercent + '%';
+    }
+    const remainingPercent = Math.max(0, 100 - appliedPercent);
+
     let html = `
-      <div class="flex items-center gap-3 mb-4">
-        <span class="badge-status ${getStatusClass(item)} text-sm px-4 py-1.5">${getStatusDisplay(item)}</span>
-        <span class="font-mono font-bold text-gray-800 text-sm">${item.orderId || item.id}</span>
-        ${item.agent ? `<span class="text-xs text-gray-400">(Agent: ${item.agent})</span>` : ''}
+      <div class="flex items-center justify-between flex-wrap gap-2 mb-4 pb-3 border-b border-gray-100">
+        <div class="flex items-center gap-3">
+          <span class="badge-status ${getStatusClass(item)} text-sm px-4 py-1.5">${getStatusDisplay(item)}</span>
+          <span class="font-mono font-bold text-gray-800 text-sm">${esc(item.orderId || item.id)}</span>
+          ${item.agent ? `<span class="text-xs text-gray-400">(Agent: ${esc(item.agent)})</span>` : ''}
+        </div>
+        <div class="text-xs text-gray-500 font-medium">
+          📅 ${formatOrderDateDisplay(item)}
+        </div>
+      </div>
+
+      <!-- ===== Purchase Details Card (Top Breakdown) ===== -->
+      <div class="p-4 rounded-2xl bg-gradient-to-br from-indigo-50/70 via-white to-amber-50/70 border border-indigo-100/80 shadow-sm mb-4">
+        <div class="flex items-center justify-between pb-2.5 mb-3 border-b border-indigo-100/60">
+          <span class="text-xs font-bold text-indigo-900 uppercase tracking-wider flex items-center gap-1.5">
+            <i data-lucide="receipt" class="w-4 h-4 text-indigo-600"></i> Purchase & Financial Details
+          </span>
+          <span class="text-xs font-semibold px-2.5 py-0.5 rounded-full ${item.sold ? 'bg-emerald-100 text-emerald-800' : (item.status === 'pickup' ? 'bg-blue-100 text-blue-800' : 'bg-gray-100 text-gray-700')}">
+            ${item.sold ? '✅ Sold Out' : (item.status === 'pickup' ? '📦 In Stock' : getStatusDisplay(item))}
+          </span>
+        </div>
+
+        <div class="grid grid-cols-2 sm:grid-cols-3 gap-3 mb-3">
+          <div class="bg-white/90 p-2.5 rounded-xl border border-gray-100 shadow-xs">
+            <div class="text-[10px] font-bold text-gray-400 uppercase tracking-wider">Purchase Price</div>
+            <div class="text-base font-bold text-gray-800 mt-0.5">${purchaseVal > 0 ? formatINR(purchaseVal) : '—'}</div>
+          </div>
+          <div class="bg-white/90 p-2.5 rounded-xl border border-gray-100 shadow-xs">
+            <div class="text-[10px] font-bold text-amber-600 uppercase tracking-wider">Commission (${rateLabel})</div>
+            <div class="text-base font-bold text-amber-700 mt-0.5" data-testid="detail-commission-paid">${finCommissionHtml}</div>
+          </div>
+          <div class="bg-white/90 p-2.5 rounded-xl border border-gray-100 shadow-xs col-span-2 sm:col-span-1">
+            <div class="text-[10px] font-bold text-indigo-600 uppercase tracking-wider">Total Investment</div>
+            <div class="text-base font-bold text-indigo-700 mt-0.5" data-testid="detail-total-amount">${finTotalHtml}</div>
+          </div>
+        </div>
+
+        ${purchaseVal > 0 ? `
+        <div class="bg-white/80 p-2.5 rounded-xl border border-gray-100">
+          <div class="flex items-center justify-between text-xs mb-1.5 font-medium">
+            <span class="text-amber-800 flex items-center gap-1.5">
+              <span class="w-2.5 h-2.5 rounded-full bg-amber-500 inline-block"></span>
+              Commission Applied: <strong class="font-bold">${appliedPercent}%</strong> (${formatINR(commVal)})
+            </span>
+            <span class="text-emerald-800 flex items-center gap-1.5">
+              <span class="w-2.5 h-2.5 rounded-full bg-emerald-500 inline-block"></span>
+              Net Retained: <strong class="font-bold">${remainingPercent}%</strong> (${formatINR(purchaseVal - commVal)})
+            </span>
+          </div>
+          <div class="w-full bg-gray-200 rounded-full h-2 overflow-hidden flex">
+            <div class="bg-amber-500 h-2 transition-all duration-300" style="width: ${appliedPercent}%" title="Applied Commission: ${appliedPercent}%"></div>
+            <div class="bg-emerald-500 h-2 transition-all duration-300" style="width: ${remainingPercent}%" title="Net Retained: ${remainingPercent}%"></div>
+          </div>
+        </div>` : ''}
       </div>
 
       <div class="detail-grid">
-        <div class="detail-item"><div class="label">Phone Model</div><div class="value">${item.phoneModel || '—'}</div></div>
-        <div class="detail-item"><div class="label">IMEI</div><div class="value font-mono text-xs">${item.imei || '—'}</div></div>
-        ${item.imei2 ? `<div class="detail-item"><div class="label">IMEI 2</div><div class="value font-mono text-xs">${item.imei2}</div></div>` : ''}
+        <div class="detail-item"><div class="label">Phone Model</div><div class="value">${esc(item.phoneModel || '—')}</div></div>
+        <div class="detail-item"><div class="label">IMEI</div><div class="value font-mono text-xs">${esc(item.imei || '—')}</div></div>
+        ${item.imei2 ? `<div class="detail-item"><div class="label">IMEI 2</div><div class="value font-mono text-xs">${esc(item.imei2)}</div></div>` : ''}
         <div class="detail-item"><div class="label">Purchase Price</div><div class="value font-bold">${item.value !== undefined && item.value !== null ? formatINR(item.value) : '—'}</div></div>
-        <div class="detail-item"><div class="label">Customer Name</div><div class="value">${item.customerName || '—'}</div></div>
-        <div class="detail-item"><div class="label">RAM / Storage</div><div class="value">${getRamStorageText(item) || '—'}</div></div>
-        <div class="detail-item"><div class="label">Network</div><div class="value">${item.networkType || '—'}</div></div>
-        <div class="detail-item"><div class="label">Reason</div><div class="value">${item.reason || '—'}</div></div>
+        <div class="detail-item"><div class="label">Commission Paid</div><div class="value amber">${finCommissionHtml}</div></div>
+        <div class="detail-item"><div class="label">Total Amount</div><div class="value font-bold">${finTotalHtml}</div></div>
+        <div class="detail-item"><div class="label">Customer Name</div><div class="value">${esc(item.customerName || '—')}</div></div>
+        <div class="detail-item"><div class="label">RAM / Storage</div><div class="value">${esc(getRamStorageText(item) || '—')}</div></div>
+        <div class="detail-item"><div class="label">Network</div><div class="value">${esc(item.networkType || '—')}</div></div>
+        <div class="detail-item"><div class="label">Reason</div><div class="value">${esc(item.reason || '—')}</div></div>
         <div class="detail-item"><div class="label">Status</div><div class="value">${getStatusDisplay(item)}</div></div>
-        <div class="detail-item"><div class="label">Time (IST)</div><div class="value text-xs">${item.timestampIST || item.timestamp || '—'}</div></div>
+        <div class="detail-item"><div class="label">Time (IST)</div><div class="value text-xs">${esc(item.timestampIST || item.timestamp || '—')}${pickupDateMissing(item) ? ' ' + NEEDS_REVIEW_BADGE_HTML : ''}</div></div>
         ${holdHtml}
         ${saleHtml}
       </div>
@@ -3066,6 +3590,19 @@ async function saveEdit() {
 
   if (!orderId) {
     showToast('Order ID required', 'error');
+    return;
+  }
+
+  // Pickup date & time can never be missing: keep a valid existing one, or
+  // require a valid new one. Nothing is ever defaulted to today.
+  if (datetimeVal) {
+    const chosen = new Date(datetimeVal);
+    if (isNaN(chosen.getTime()) || chosen.getFullYear() < 2000) {
+      showToast('Enter a valid pickup date & time', 'error');
+      return;
+    }
+  } else if (!getPickupDateYMD(editData)) {
+    showToast('This record has no valid pickup date — set the Date & Time before saving', 'error');
     return;
   }
 
@@ -7005,7 +7542,7 @@ async function refreshAll() {
   isRefreshing = true;
   showToast('🔄 Refreshing...', 'info');
 
-  invalidate('pickups', 'pending', 'users', 'deposits', 'attendance', 'salary_payments', 'returns');
+  invalidate('pickups', 'pending', 'users', 'deposits', 'attendance', 'salary_payments', 'returns', 'commission_config', 'commission_history');
 
   await Promise.allSettled([
     loadDashboard(true),
@@ -7017,7 +7554,8 @@ async function refreshAll() {
     loadReturns(true),
     loadDeposits(true),
     loadAgents(true),
-    loadOutsidePickups(true)
+    loadOutsidePickups(true),
+    loadCommissionPage(true)
   ]);
 
   isRefreshing = false;
@@ -7513,6 +8051,8 @@ async function viewOutsidePickup(pickupId) {
           <div class="flex justify-between"><span class="text-gray-500">RAM / Storage:</span><strong>${esc(p.ram || '—')} / ${esc(p.storage || '—')}</strong></div>
           <div class="flex justify-between"><span class="text-gray-500">Network:</span><strong>${esc(p.networkType || '—')}</strong></div>
           <div class="flex justify-between"><span class="text-gray-500">Agreed Value:</span><strong class="text-green-700">${formatINR(Number(p.value) || 0)}</strong></div>
+          <div class="flex justify-between"><span class="text-gray-500">Commission Paid:</span><strong class="text-amber-700">${formatINR(0)}</strong></div>
+          <div class="flex justify-between"><span class="text-gray-500">Total Amount:</span><strong>${formatINR(Number(p.value) || 0)}</strong></div>
           ${p.customerName ? `<div class="flex justify-between"><span class="text-gray-500">Customer:</span><strong>${esc(p.customerName)}</strong></div>` : ''}
           ${p.aadhaarNumber ? `<div class="flex justify-between"><span class="text-gray-500">Aadhaar:</span><strong class="font-mono text-[11px]">${esc(p.aadhaarNumber)}</strong></div>` : ''}
           ${p.billNumber ? `<div class="flex justify-between"><span class="text-gray-500">Bill No:</span><strong>${esc(p.billNumber)}</strong></div>` : ''}
@@ -9255,12 +9795,12 @@ async function viewReturnDetail(returnId) {
     if (p) {
       purchaseValue = Number(p.value) || 0;
       if (isOutsidePickupItem(p)) commission = 0;
-      else if (commission === null) commission = getItemCommission(p, purchaseValue);
-      if (isOutsidePickupItem(p) || grossProfit === null) grossProfit = salePrice - purchaseValue - commission;
+      else if (commission === null && !commissionNeedsReview(p)) commission = getItemCommission(p, purchaseValue);
+      if (isOutsidePickupItem(p) || (grossProfit === null && commission !== null)) grossProfit = salePrice - purchaseValue - commission;
       if (finalNetProfit === null) {
         finalNetProfit = (p.finalNetProfit !== undefined && p.finalNetProfit !== null)
           ? Number(p.finalNetProfit)
-          : (grossProfit - overheadPerPhone);
+          : (grossProfit === null ? null : grossProfit - overheadPerPhone);
       }
     }
   } catch (_) {}
@@ -9373,8 +9913,9 @@ async function viewReturnDetail(returnId) {
         <div class="text-[10px] font-bold text-gray-500 uppercase mb-1.5">💰 Original Sale</div>
         <div class="grid grid-cols-2 gap-2 text-xs">
           <div><span class="text-gray-500">Sale Price:</span> <strong>${formatINR(salePrice)}</strong></div>
-          <div><span class="text-gray-500">Commission:</span> <strong class="text-amber-700">${commissionDisplay}</strong></div>
-          <div><span class="text-gray-500">Purchase:</span> <strong>${formatINR(purchaseValue)}</strong></div>
+          <div><span class="text-gray-500">Commission Paid:</span> <strong class="text-amber-700">${commissionDisplay}</strong></div>
+          <div><span class="text-gray-500">Purchase Price:</span> <strong>${formatINR(purchaseValue)}</strong></div>
+          <div><span class="text-gray-500">Total Amount:</span> <strong>${commission === null ? '—' : formatINR(purchaseValue + commission)}</strong></div>
           <div><span class="text-gray-500">Gross Profit:</span> <strong class="${(grossProfit || 0) >= 0 ? 'text-green-600' : 'text-red-600'}">${grossDisplay}</strong></div>
           <div><span class="text-gray-500">Final Net:</span> <strong class="${(finalNetProfit || 0) >= 0 ? 'text-blue-600' : 'text-red-600'}">${finalDisplay}</strong></div>
           <div><span class="text-gray-500">Buyer:</span> <strong>${esc(r.originalBuyerName || '—')}</strong></div>
@@ -9912,3 +10453,725 @@ window.renderReturnsSummary  = renderReturnsSummary;
 window.toggleInventoryReturnedOnly = toggleInventoryReturnedOnly;
 window.setInventorySort      = setInventorySort;
 window.setSalesTypeFilter    = setSalesTypeFilter;
+
+// ================================================================
+// COMMISSION CONFIG PAGE — set commission % with an effective date
+// ----------------------------------------------------------------
+// The admin sets a commission structure (slab rates) with an effective
+// date. The structure applies to phones by their ORIGINAL PICKUP DATE:
+// phones picked up on or after the effective date get the new rates;
+// phones picked up before it keep the rate applicable on their pickup
+// date.
+//
+// Saving a version:
+//   1. stores it at commission_config/versions/{id}
+//   2. recalculates every affected record — unsold, sold and returned
+//      (outside pickups always stay ₹0) — using each phone's pickup
+//      date, rewriting only stored fields that would otherwise disagree
+//      (commission, gross/final profit snapshots, active sale-history
+//      entries, returns/{id} originals, return-history entries)
+//   3. writes a per-record history entry at commission_history/{changeId}
+//      with the previous/new percentage and amount, the phone's pickup
+//      date and the effective date.
+// ================================================================
+
+let commissionHistoryCache = {};
+
+function commissionBracketsForStorage(brackets) {
+  return (brackets || []).map(b => ({
+    min: Number(b.min) || 0,
+    max: (b.max === Infinity || b.max === null || b.max === undefined) ? null : (Number(b.max) || 0),
+    type: b.type === 'fixed' ? 'fixed' : 'percentage',
+    value: Number(b.value) || 0
+  }));
+}
+
+async function loadCommissionPage(force = false) {
+  try {
+    const [rawVersions, pickups, returns, outside, rawHistory] = await Promise.all([
+      getData('commission_config', force),
+      getData('pickups', force),
+      getData('returns', force),
+      getData('outside_pickups', force),
+      getData('commission_history', force)
+    ]);
+
+    applyCommissionConfig(rawVersions);
+    knownOutsidePickupIds = new Set(Object.keys(outside || {}));
+    commissionHistoryCache = rawHistory || {};
+
+    const current = getLatestCommissionForToday();
+    renderCommissionCurrentCard(commissionVersionsCache, current);
+    renderCommissionSlabEditor(current.brackets);
+    if (!getVal('commissionEffectiveDate')) setVal('commissionEffectiveDate', getLocalYMD());
+    renderCommissionHistory();
+  } catch (e) {
+    console.error('Commission page load error:', e);
+    // Render the built-in default structure so the page is never blank
+    renderCommissionCurrentCard([], DEFAULT_COMMISSION_CONFIG);
+    if (!document.querySelector('#commissionSlabRows tr')) {
+      renderCommissionSlabEditor(DEFAULT_COMMISSION_CONFIG.brackets);
+      if (!getVal('commissionEffectiveDate')) setVal('commissionEffectiveDate', getLocalYMD());
+    }
+    showToast('Error loading commission data', 'error');
+  }
+  refreshIcons();
+}
+
+function getLatestCommissionForToday() {
+  return getConfigForDate(commissionVersionsCache, getLocalYMD());
+}
+
+function renderCommissionCurrentCard(versions, current) {
+  const card = $('commissionCurrentCard');
+  if (!card) return;
+
+  const list = sortCommissionVersions(versions || []);
+  const todayYMD = getLocalYMD();
+  const upcoming = list.filter(v => v.effectiveDate > todayYMD);
+
+  const rowsHtml = (current.brackets || []).map(b => {
+    const unlimited = (b.max === Infinity || b.max === null || b.max === undefined);
+    const slab = formatINR(b.min) + (unlimited ? ' and above' : ' – ' + formatINR(b.max));
+    const val = b.type === 'percentage' ? (b.value + '%') : formatINR(b.value) + ' flat';
+    return `<tr class="border-b border-gray-50">
+      <td class="py-2 px-3 text-gray-700 font-semibold">${slab}</td>
+      <td class="py-2 px-3 text-gray-600">${unlimited ? '∞ (no limit)' : formatINR(b.max)}</td>
+      <td class="py-2 px-3 text-gray-600">${b.type === 'percentage' ? '% of purchase price' : 'flat amount'}</td>
+      <td class="py-2 px-3 font-bold text-indigo-600">${val}</td>
+    </tr>`;
+  }).join('');
+
+  const upcomingHtml = upcoming.length
+    ? `<div class="mt-3 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-700" data-testid="commission-upcoming-banner">
+         <strong>Scheduled structure${upcoming.length === 1 ? '' : 's'}:</strong>
+         ${upcoming.map(v => `effective <strong>${esc(v.effectiveDate)}</strong>${v.note ? ' — ' + esc(v.note) : ''}`).join(' · ')}
+       </div>`
+    : '';
+
+  card.innerHTML = `
+    <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+      <h3 class="font-bold text-gray-800 flex items-center gap-2">
+        <i data-lucide="badge-dollar-sign" class="w-5 h-5 text-indigo-600"></i>
+        Current Commission Structure
+      </h3>
+      <div class="flex items-center gap-2">
+        <span class="badge-status pickup" data-testid="commission-current-effective-badge">Effective ${esc(current.effectiveDate)}</span>
+        ${list.length ? '' : '<span class="text-[10px] text-gray-400 font-semibold uppercase">built-in — nothing custom saved yet</span>'}
+      </div>
+    </div>
+    ${current.note ? `<p class="text-xs text-gray-500 mb-3">${esc(current.note)}</p>` : ''}
+    <div class="overflow-x-auto">
+      <table class="w-full text-sm" data-testid="commission-current-table">
+        <thead>
+          <tr class="bg-gray-50 border-b border-gray-100">
+            <th class="text-left py-2 px-3 text-xs font-bold text-gray-500 uppercase">Pickup Amount Slab</th>
+            <th class="text-left py-2 px-3 text-xs font-bold text-gray-500 uppercase">Upper Bound</th>
+            <th class="text-left py-2 px-3 text-xs font-bold text-gray-500 uppercase">Type</th>
+            <th class="text-left py-2 px-3 text-xs font-bold text-gray-500 uppercase">Commission</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    </div>
+    <p class="text-[11px] text-gray-400 mt-3">Applied by each phone's <strong>original pickup date</strong> — phones picked up on or after the effective date of a structure get its rates; phones picked up earlier keep the structure that applied on their pickup date. Outside pickups always carry ₹0 commission.</p>
+    ${upcomingHtml}
+  `;
+}
+
+function commissionSlabRowHtml(bracket, isLastRow) {
+  const b = bracket || { min: 0, max: Infinity, type: 'percentage', value: '' };
+  const unlimited = (b.max === Infinity || b.max === null || b.max === undefined);
+  const inputCls = 'px-3 py-2 border border-gray-200 rounded-xl text-sm outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100 w-28 bg-white';
+  return `
+    <tr class="border-b border-gray-50" data-testid="commission-slab-row">
+      <td class="py-2 px-2"><input type="number" min="0" step="1" class="${inputCls}" data-field="min" data-testid="commission-slab-min-input" value="${b.min === undefined ? 0 : b.min}"></td>
+      <td class="py-2 px-2"><input type="number" min="0" step="1" class="${inputCls}" data-field="max" data-testid="commission-slab-max-input" value="${unlimited ? '' : b.max}" placeholder="${isLastRow ? 'blank = no limit' : 'required'}"></td>
+      <td class="py-2 px-2">
+        <select class="${inputCls} w-32" data-field="type" data-testid="commission-slab-type-select">
+          <option value="percentage" ${b.type !== 'fixed' ? 'selected' : ''}>% of price</option>
+          <option value="fixed" ${b.type === 'fixed' ? 'selected' : ''}>₹ flat</option>
+        </select>
+      </td>
+      <td class="py-2 px-2"><input type="number" min="0" step="1" class="${inputCls}" data-field="value" data-testid="commission-slab-value-input" value="${b.value === undefined ? '' : b.value}" placeholder="${b.type === 'fixed' ? 'e.g. 2500' : 'e.g. 10'}"></td>
+      <td class="py-2 px-2 text-right">
+        <button type="button" class="btn-action edit" data-testid="commission-remove-slab-button" onclick="removeCommissionSlabRow(this)"><i data-lucide="trash-2"></i></button>
+      </td>
+    </tr>`;
+}
+
+function renderCommissionSlabEditor(brackets) {
+  const tbody = $('commissionSlabRows');
+  if (!tbody) return;
+  const list = (brackets || []).slice().sort((a, b) => (Number(a.min) || 0) - (Number(b.min) || 0));
+  tbody.innerHTML = list.map((b, i) => commissionSlabRowHtml(b, i === list.length - 1)).join('');
+  refreshIcons();
+}
+
+function addCommissionSlabRow() {
+  const tbody = $('commissionSlabRows');
+  if (!tbody) return;
+  tbody.insertAdjacentHTML('beforeend', commissionSlabRowHtml(null, true));
+  refreshIcons();
+}
+
+function removeCommissionSlabRow(btn) {
+  const tr = btn && btn.closest ? btn.closest('tr') : null;
+  if (!tr || !tr.parentElement) return;
+  if (tr.parentElement.children.length <= 1) {
+    showToast('At least one slab is required', 'error');
+    return;
+  }
+  tr.remove();
+}
+
+function collectCommissionForm() {
+  const effectiveDate = getVal('commissionEffectiveDate');
+  if (!effectiveDate) return { ok: false, error: 'Pick an effective date' };
+
+  const note = getVal('commissionNote').trim();
+
+  const rows = [];
+  document.querySelectorAll('#commissionSlabRows tr[data-testid="commission-slab-row"]').forEach(tr => {
+    const get = (field) => tr.querySelector(`[data-field="${field}"]`);
+    rows.push({
+      min: get('min') ? get('min').value : '',
+      max: get('max') ? get('max').value : '',
+      type: get('type') ? get('type').value : 'percentage',
+      value: get('value') ? get('value').value : ''
+    });
+  });
+
+  if (!rows.length) return { ok: false, error: 'Add at least one slab' };
+
+  let brackets;
+  try {
+    brackets = rows.map(r => {
+      const min = Number(r.min);
+      const value = Number(r.value);
+      if (!Number.isFinite(min) || min < 0) throw new Error('Every slab needs a Min (₹) of 0 or more');
+      if (r.max !== '' && Number(r.max) < min) throw new Error('Each slab Max must be greater than or equal to its Min');
+      if (!Number.isFinite(value) || value <= 0) throw new Error('Every slab needs a Value greater than 0');
+      if (r.type === 'percentage' && value > 100) throw new Error('A percentage slab cannot exceed 100%');
+      return {
+        min: Math.round(min),
+        max: r.max === '' ? Infinity : Math.round(Number(r.max)),
+        type: r.type === 'fixed' ? 'fixed' : 'percentage',
+        value: Math.round(value)
+      };
+    }).sort((a, b) => a.min - b.min);
+
+    for (let i = 0; i < brackets.length; i++) {
+      if (i < brackets.length - 1 && brackets[i].max === Infinity) {
+        throw new Error('Only the highest slab can be unlimited — give the other slabs a Max');
+      }
+      if (i > 0 && brackets[i].min <= brackets[i - 1].min) {
+        throw new Error('Slab Min values must be unique and increasing');
+      }
+      if (i > 0 && brackets[i].min <= brackets[i - 1].max) {
+        throw new Error('Slabs cannot overlap — ' + formatINR(brackets[i - 1].max) + ' is covered twice');
+      }
+    }
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+
+  return { ok: true, candidate: { effectiveDate, note, brackets } };
+}
+
+function commissionGapRanges(brackets) {
+  const gaps = [];
+  const sorted = (brackets || []).slice().sort((a, b) => a.min - b.min);
+  if (sorted.length && sorted[0].min > 0) gaps.push({ min: 0, max: sorted[0].min - 1 });
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i].min > sorted[i - 1].max + 1) gaps.push({ min: sorted[i - 1].max + 1, max: sorted[i].min - 1 });
+  }
+  return gaps;
+}
+
+function commissionSampleRowsHtml(changes, limit) {
+  return changes.slice(0, limit || changes.length).map(c => `
+    <tr class="border-b border-gray-100">
+      <td class="py-1.5 px-2 font-mono text-xs">${esc(c.orderId || c.pickupId)}</td>
+      <td class="py-1.5 px-2 text-xs">${esc(c.model || '—')}</td>
+      <td class="py-1.5 px-2 text-xs capitalize">${esc(c.recordStatus)}</td>
+      <td class="py-1.5 px-2 text-xs">${esc(c.pickupDate)}</td>
+      <td class="py-1.5 px-2 text-xs text-right">${c.previousRateLabel || formatINR(c.previousCommission)} → <strong>${c.newRateLabel || formatINR(c.newCommission)}</strong></td>
+      <td class="py-1.5 px-2 text-xs text-right">${formatINR(c.previousCommission)} → <strong>${formatINR(c.newCommission)}</strong></td>
+    </tr>`).join('');
+}
+
+async function previewCommissionImpact() {
+  const collected = collectCommissionForm();
+  if (!collected.ok) { showToast(collected.error, 'error'); return; }
+  await openCommissionPreview(collected.candidate);
+}
+
+function saveCommissionConfig() {
+  const collected = collectCommissionForm();
+  if (!collected.ok) { showToast(collected.error, 'error'); return; }
+  openCommissionPreview(collected.candidate);
+}
+
+async function openCommissionPreview(candidate) {
+  try {
+    Swal.fire({ title: 'Calculating impact…', allowOutsideClick: false, didOpen: () => Swal.showLoading() });
+
+    const [pickups, returns, outside] = await Promise.all([
+      getData('pickups', true),
+      getData('returns', true),
+      getData('outside_pickups', true)
+    ]);
+    knownOutsidePickupIds = new Set(Object.keys(outside || {}));
+
+    const plan = planCommissionRecalc(commissionVersionsCache, candidate, pickups, returns || {});
+    const gaps = commissionGapRanges(candidate.brackets);
+    const delta = plan.changes.reduce((s, c) => s + (c.newCommission - c.previousCommission), 0);
+
+    const previewHtml = `
+      <div class="text-left">
+        <p class="text-sm mb-2">New structure effective <strong>${esc(candidate.effectiveDate)}</strong>${candidate.note ? ' · ' + esc(candidate.note) : ''}</p>
+        <p class="text-xs text-gray-500 mb-3">Rates apply by each phone's original pickup date — phones picked up on or after the effective date move to the new rates; phones picked up before it keep the rate applicable on their pickup date.</p>
+        <div class="grid grid-cols-2 gap-2 text-sm mb-3" data-testid="commission-preview-counts">
+          <div class="rounded-lg bg-gray-50 p-2">Unsold phones: <strong>${plan.counts.unsold}</strong></div>
+          <div class="rounded-lg bg-gray-50 p-2">Sold phones: <strong>${plan.counts.sold}</strong></div>
+          <div class="rounded-lg bg-gray-50 p-2">Returned phones: <strong>${plan.counts.returned}</strong></div>
+          <div class="rounded-lg bg-gray-50 p-2">Outside pickups: <strong>${plan.counts.outside}</strong> <span class="text-[10px] text-gray-400">(stay ₹0)</span></div>
+        </div>
+        <p class="text-xs text-gray-500 mb-2" data-testid="commission-preview-untouched">Only pickups from <strong>${esc(candidate.effectiveDate)}</strong> up to today are in scope. Left untouched: <strong>${plan.counts.beforeEffective}</strong> pickup(s) before the effective date${plan.counts.superseded ? ` · ${plan.counts.superseded} governed by a later structure` : ''}${plan.counts.futureDated ? ` · ${plan.counts.futureDated} future-dated` : ''} · ${plan.counts.unchanged} in range with no commission change.</p>
+        ${plan.counts.needsReview ? `<p class="text-xs text-red-600 mb-2" data-testid="commission-preview-needs-review">${plan.counts.needsReview} phone(s) have no valid pickup date — marked Needs Review and left unchanged.</p>` : ''}
+        ${gaps.length ? `<p class="text-xs text-amber-600 mb-2">⚠ No slab covers ${gaps.map(g => formatINR(g.min) + '–' + formatINR(g.max)).join(', ')} — phones in that range will get ₹0 commission.</p>` : ''}
+        ${plan.changes.length ? `
+          <p class="text-xs text-gray-700 mb-1" data-testid="commission-preview-affected">Net commission change: <strong>${delta >= 0 ? '+' : ''}${formatINR(delta)}</strong> — <strong>all ${plan.changes.length} affected record(s)</strong> are listed below (scroll to review every one):</p>
+          <div class="overflow-auto mb-2" style="max-height:50vh" data-testid="commission-preview-list">
+            <table class="w-full text-sm">
+              <thead style="position:sticky;top:0;z-index:1;background:#f9fafb">
+                <tr class="bg-gray-50 border-b border-gray-100">
+                  <th class="text-left py-1.5 px-2 text-[10px] font-bold text-gray-500 uppercase">Order</th>
+                  <th class="text-left py-1.5 px-2 text-[10px] font-bold text-gray-500 uppercase">Model</th>
+                  <th class="text-left py-1.5 px-2 text-[10px] font-bold text-gray-500 uppercase">Status</th>
+                  <th class="text-left py-1.5 px-2 text-[10px] font-bold text-gray-500 uppercase">Pickup Date</th>
+                  <th class="text-right py-1.5 px-2 text-[10px] font-bold text-gray-500 uppercase">Rate</th>
+                  <th class="text-right py-1.5 px-2 text-[10px] font-bold text-gray-500 uppercase">Amount</th>
+                </tr>
+              </thead>
+              <tbody>${commissionSampleRowsHtml(plan.changes)}</tbody>
+            </table>
+          </div>`
+        : `<p class="text-sm text-green-600" data-testid="commission-preview-none">No existing records change — the new structure will simply apply to phones picked up on or after ${esc(candidate.effectiveDate)}.</p>`}
+      </div>`;
+
+    const res = await Swal.fire({
+      title: 'Save Commission Structure?',
+      html: previewHtml,
+      width: 'min(1000px, 97vw)',
+      showCancelButton: true,
+      ...(plan.changes.length ? {
+        input: 'checkbox',
+        inputValue: 0,
+        inputPlaceholder: `I have reviewed all ${plan.changes.length} affected record(s)`,
+        inputValidator: (v) => (!v ? 'Tick the box to confirm you reviewed every affected record' : undefined)
+      } : {}),
+      confirmButtonText: '✅ Save & Recalculate',
+      cancelButtonText: 'Cancel',
+      confirmButtonColor: '#4f46e5',
+      cancelButtonColor: '#64748b'
+    });
+
+    if (res.isConfirmed) await saveCommissionChange(candidate, plan);
+  } catch (e) {
+    console.error('Commission preview error:', e);
+    Swal.close();
+    showToast('Preview failed', 'error');
+  }
+}
+
+let commissionSaveInFlight = false;
+
+async function saveCommissionChange(candidate, plan) {
+  if (commissionSaveInFlight) return;   // never write the same change/history twice
+  commissionSaveInFlight = true;
+  try {
+    // Safety net: refuse to write anything that is not on/after the effective date
+    const outOfScope = plan.changes.filter(c => !(c.pickupDate >= candidate.effectiveDate));
+    if (outOfScope.length) {
+      console.error('Aborted: records before the effective date in the plan', outOfScope);
+      showToast('Aborted — the plan contained records before the effective date. Nothing was saved.', 'error', 6000);
+      return;
+    }
+
+    const versionId = 'cfg_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5);
+    const changeId = 'chg_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5);
+    const storedBrackets = commissionBracketsForStorage(candidate.brackets);
+    const now = Date.now();
+
+    const version = {
+      id: versionId,
+      effectiveDate: candidate.effectiveDate,
+      brackets: storedBrackets,
+      note: candidate.note || '',
+      createdAt: now,
+      createdBy: 'admin',
+      createdByName: 'Admin'
+    };
+
+    const historyChanges = plan.changes.map(c => {
+      const row = {
+        pickupId: c.pickupId,
+        orderId: c.orderId || '',
+        model: c.model || '',
+        imei: c.imei || '',
+        recordStatus: c.recordStatus,
+        pickupDate: c.pickupDate || '',
+        effectiveDate: c.effectiveDate || candidate.effectiveDate,
+        previousPercent: (c.previousPercent === null || c.previousPercent === undefined) ? null : c.previousPercent,
+        newPercent: (c.newPercent === null || c.newPercent === undefined) ? null : c.newPercent,
+        previousRateLabel: c.previousRateLabel || '',
+        newRateLabel: c.newRateLabel || '',
+        previousCommission: c.previousCommission || 0,
+        newCommission: c.newCommission || 0,
+        previousGrossProfit: (c.previousGrossProfit === undefined) ? null : c.previousGrossProfit,
+        newGrossProfit: (c.newGrossProfit === undefined) ? null : c.newGrossProfit,
+        previousFinalNetProfit: (c.previousFinalNetProfit === undefined) ? null : c.previousFinalNetProfit,
+        newFinalNetProfit: (c.newFinalNetProfit === undefined) ? null : c.newFinalNetProfit
+      };
+      if (c.returnId) row.returnId = c.returnId;
+      if (c.storedOnRecord) row.storedOnRecord = true;
+      return row;
+    });
+
+    const historyRecord = {
+      changeId,
+      changedAt: now,
+      changedBy: 'admin',
+      changedByName: 'Admin',
+      configId: versionId,
+      effectiveDate: candidate.effectiveDate,
+      note: candidate.note || '',
+      brackets: storedBrackets,
+      summary: {
+        affected: plan.counts.affected,
+        unsold: plan.counts.unsold,
+        sold: plan.counts.sold,
+        returned: plan.counts.returned,
+        outside: plan.counts.outside,
+        unchanged: plan.counts.unchanged,
+        needsReview: plan.counts.needsReview || 0,
+        commissionDelta: historyChanges.reduce((s, c) => s + (c.newCommission - c.previousCommission), 0)
+      },
+      changes: historyChanges
+    };
+
+    // One atomic multi-path write — the new version, every affected record
+    // and the history entry — mirroring the app's existing update() pattern
+    const updates = {
+      [`commission_config/versions/${versionId}`]: version,
+      [`commission_history/${changeId}`]: historyRecord
+    };
+
+    plan.changes.forEach(c => {
+      if (c.recordStatus === 'sold') {
+        updates[`pickups/${c.pickupId}/commission`] = c.newCommission;
+        updates[`pickups/${c.pickupId}/grossProfit`] = c.newGrossProfit;
+        updates[`pickups/${c.pickupId}/profit`] = c.newGrossProfit;
+        updates[`pickups/${c.pickupId}/finalNetProfit`] = c.newFinalNetProfit;
+        if (c.newSaleHistory) updates[`pickups/${c.pickupId}/saleHistory`] = c.newSaleHistory;
+      } else if (c.recordStatus === 'returned') {
+        if (c.returnId) {
+          updates[`returns/${c.returnId}/originalCommission`] = c.newReturnOriginalCommission;
+          updates[`returns/${c.returnId}/originalGrossProfit`] = c.newReturnOriginalGrossProfit;
+          updates[`returns/${c.returnId}/originalFinalNetProfit`] = c.newReturnOriginalFinalNetProfit;
+        }
+        if (c.newReturnHistory) updates[`pickups/${c.pickupId}/returnHistory`] = c.newReturnHistory;
+      }
+      else if (c.recordStatus === 'unsold' && c.storedOnRecord) {
+        updates[`pickups/${c.pickupId}/commission`] = c.newCommission;
+      }
+      // Other unsold phones store no commission — it resolves live under the new version
+    });
+
+    await db.ref().update(updates);
+
+    invalidate('pickups', 'returns', 'commission_config', 'commission_history');
+
+    if (plan.counts.affected > 0) {
+      showToast(`✅ Commission structure saved · ${plan.counts.affected} record(s) recalculated`, 'success', 5000);
+    } else {
+      showToast('✅ Commission structure saved — no existing records affected yet', 'success');
+    }
+
+    await loadCommissionPage(true);
+    loadDashboard(true);
+    if (currentPageView === 'inventory') loadInventory(true);
+    if (currentPageView === 'sales') loadSales(true);
+    if (currentPageView === 'returns') loadReturns(true);
+  } catch (e) {
+    console.error('Save commission structure error:', e);
+    showToast('Failed to save commission structure', 'error');
+  } finally {
+    commissionSaveInFlight = false;
+  }
+}
+
+// ----------------------------------------------------------------
+// UNDO — pure planner, no writes. Rebuilds the exact "before" state of every
+// record a history entry changed, using the previous values stored in that
+// entry. A record is restored only if it still holds the value that change
+// wrote (so nothing edited afterwards is overwritten); otherwise it is left
+// alone and counted as skipped. Unsold phones store no commission, so they
+// return to the previous structure once the version is removed.
+// ----------------------------------------------------------------
+function planCommissionUndo(h, pickups, returns) {
+  const updates = {};
+  let restored = 0, skipped = 0;
+  const changes = Array.isArray(h && h.changes) ? h.changes : [];
+  const nullable = v => (v === undefined ? null : v);
+
+  changes.forEach(c => {
+    const item = (pickups || {})[c.pickupId];
+    if (!item || isOutsidePickupItem(item)) { skipped++; return; }
+
+    if (c.recordStatus === 'unsold') {
+      if (c.storedOnRecord) {
+        if (!hasStoredCommission(item) || Number(item.commission) !== Number(c.newCommission)) { skipped++; return; }
+        updates[`pickups/${c.pickupId}/commission`] = c.previousCommission;
+      }
+      restored++;
+      return;
+    }
+
+    if (c.recordStatus === 'sold') {
+      if (item.sold !== true || !hasStoredCommission(item) || Number(item.commission) !== Number(c.newCommission)) { skipped++; return; }
+      updates[`pickups/${c.pickupId}/commission`] = c.previousCommission;
+      updates[`pickups/${c.pickupId}/grossProfit`] = nullable(c.previousGrossProfit);
+      updates[`pickups/${c.pickupId}/profit`] = nullable(c.previousGrossProfit);
+      updates[`pickups/${c.pickupId}/finalNetProfit`] = nullable(c.previousFinalNetProfit);
+      if (Array.isArray(item.saleHistory)) {
+        updates[`pickups/${c.pickupId}/saleHistory`] = item.saleHistory.map(entry => (entry && entry.status === 'active')
+          ? Object.assign({}, entry, { commission: c.previousCommission, grossProfit: nullable(c.previousGrossProfit), finalNetProfit: nullable(c.previousFinalNetProfit) })
+          : entry);
+      }
+      restored++;
+      return;
+    }
+
+    if (c.recordStatus === 'returned') {
+      const ret = c.returnId ? (returns || {})[c.returnId] : null;
+      if (!ret || Number(ret.originalCommission) !== Number(c.newCommission)) { skipped++; return; }
+      updates[`returns/${c.returnId}/originalCommission`] = c.previousCommission;
+      updates[`returns/${c.returnId}/originalGrossProfit`] = nullable(c.previousGrossProfit);
+      updates[`returns/${c.returnId}/originalFinalNetProfit`] = nullable(c.previousFinalNetProfit);
+      if (Array.isArray(item.returnHistory)) {
+        updates[`pickups/${c.pickupId}/returnHistory`] = item.returnHistory.map(entry => (entry && entry.returnId === c.returnId && entry.status === 'active')
+          ? Object.assign({}, entry, { commissionAtReturn: c.previousCommission, grossProfitAtReturn: nullable(c.previousGrossProfit), finalNetProfitAtReturn: nullable(c.previousFinalNetProfit) })
+          : entry);
+      }
+      restored++;
+      return;
+    }
+
+    skipped++;
+  });
+
+  return { updates, restored, skipped };
+}
+
+let commissionUndoInFlight = false;
+
+async function undoCommissionChange(changeKey) {
+  if (commissionUndoInFlight) return;
+  const h = (commissionHistoryCache || {})[changeKey];
+  if (!h) { showToast('History entry not found', 'error'); return; }
+  if (h.reverted) { showToast('This change has already been reversed', 'info'); return; }
+
+  const latest = Object.entries(commissionHistoryCache || {})
+    .filter(([, x]) => x && !x.reverted)
+    .sort((a, b) => (b[1].changedAt || 0) - (a[1].changedAt || 0))[0];
+  if (!latest || latest[0] !== changeKey) {
+    showToast('Only the most recent active change can be reversed — undo the newer one first', 'error');
+    return;
+  }
+
+  commissionUndoInFlight = true;
+  try {
+    const s = h.summary || {};
+    const first = await Swal.fire({
+      title: 'Undo this commission change?',
+      html: `<div class="text-left text-sm">
+        <p class="mb-2">Structure effective <strong>${esc(h.effectiveDate || '—')}</strong> will be removed and <strong>${s.affected || 0}</strong> recalculated record(s) restored to their previous commission, profit and history values.</p>
+        <p class="text-xs text-gray-500">This entry stays in the history, marked as reversed. Phones picked up on or after the effective date will go back to the structure that applied before it.</p>
+      </div>`,
+      showCancelButton: true,
+      confirmButtonText: 'Yes, Undo',
+      cancelButtonText: 'Cancel',
+      confirmButtonColor: '#dc2626',
+      cancelButtonColor: '#64748b'
+    });
+    if (!first.isConfirmed) return;
+
+    Swal.fire({ title: 'Reversing…', allowOutsideClick: false, didOpen: () => Swal.showLoading() });
+    const [pickups, returns, outside] = await Promise.all([
+      getData('pickups', true),
+      getData('returns', true),
+      getData('outside_pickups', true)
+    ]);
+    knownOutsidePickupIds = new Set(Object.keys(outside || {}));
+
+    const plan = planCommissionUndo(h, pickups, returns || {});
+
+    if (plan.skipped > 0) {
+      const go = await Swal.fire({
+        title: 'Some records changed since',
+        text: `${plan.skipped} record(s) were edited, sold, returned or removed after this structure was applied and will be left exactly as they are. Continue?`,
+        icon: 'warning',
+        showCancelButton: true,
+        confirmButtonText: 'Continue',
+        cancelButtonText: 'Cancel',
+        confirmButtonColor: '#dc2626',
+        cancelButtonColor: '#64748b'
+      });
+      if (!go.isConfirmed) return;
+    }
+
+    const now = Date.now();
+    const updates = plan.updates;
+    if (h.configId) updates[`commission_config/versions/${h.configId}`] = null;
+    updates[`commission_history/${changeKey}/reverted`] = true;
+    updates[`commission_history/${changeKey}/revertedAt`] = now;
+    updates[`commission_history/${changeKey}/revertedBy`] = 'admin';
+    updates[`commission_history/${changeKey}/revertedByName`] = 'Admin';
+    updates[`commission_history/${changeKey}/revertedSummary`] = { restored: plan.restored, skipped: plan.skipped };
+
+    await db.ref().update(updates);
+
+    invalidate('pickups', 'returns', 'commission_config', 'commission_history');
+    Swal.close();
+    showToast(`↩️ Commission change reversed · ${plan.restored} record(s) restored`, 'success', 5000);
+
+    await loadCommissionPage(true);
+    loadDashboard(true);
+    if (currentPageView === 'inventory') loadInventory(true);
+    if (currentPageView === 'sales') loadSales(true);
+    if (currentPageView === 'returns') loadReturns(true);
+  } catch (e) {
+    console.error('Undo commission change error:', e);
+    Swal.close();
+    showToast('Failed to reverse commission change', 'error');
+  } finally {
+    commissionUndoInFlight = false;
+  }
+}
+
+function renderCommissionHistory() {
+  const listEl = $('commissionHistoryList');
+  if (!listEl) return;
+
+  const entries = Object.entries(commissionHistoryCache || {})
+    .map(([key, h]) => [key, h || {}])
+    .sort((a, b) => (b[1].changedAt || 0) - (a[1].changedAt || 0));
+
+  setText('commissionHistoryCount', entries.length + ' change' + (entries.length === 1 ? '' : 's'));
+
+  if (!entries.length) {
+    listEl.innerHTML = `<div class="empty-state"><i data-lucide="inbox"></i><p class="text-sm font-medium">No commission changes recorded yet</p></div>`;
+    refreshIcons();
+    return;
+  }
+
+  // Only the most recent change that is still in force can be undone, so
+  // reversals always unwind in order and never conflict with a newer change.
+  const latestActiveKey = (entries.find(([, x]) => !x.reverted) || [])[0];
+
+  listEl.innerHTML = entries.map(([key, h]) => {
+    const s = h.summary || {};
+    const changedAt = h.changedAt ? new Date(h.changedAt).toLocaleString('en-IN') : '—';
+    const chips = [
+      `Unsold ${s.unsold || 0}`,
+      `Sold ${s.sold || 0}`,
+      `Returned ${s.returned || 0}`,
+      `Outside ₹0 × ${s.outside || 0}`,
+      `No change ${s.unchanged || 0}`
+    ].map(c => `<span class="text-[10px] font-semibold bg-gray-100 text-gray-600 px-2 py-0.5 rounded-full">${c}</span>`).join(' ');
+
+    return `
+      <div class="rounded-xl border border-gray-100 p-3" data-testid="commission-history-entry">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <p class="text-sm font-bold text-gray-800">Structure effective <strong>${esc(h.effectiveDate || '—')}</strong>${h.note ? ' · ' + esc(h.note) : ''}</p>
+            <p class="text-[11px] text-gray-400 mt-0.5">Saved ${esc(changedAt)} by ${esc(h.changedByName || h.changedBy || 'admin')}</p>
+          </div>
+          <div class="flex items-center gap-2">
+            ${h.reverted
+              ? `<span class="badge-status rejected" data-testid="commission-history-reversed-badge">Reversed ${esc(h.revertedAt ? new Date(h.revertedAt).toLocaleString('en-IN') : '')}</span>`
+              : `<span class="badge-status pickup" data-testid="commission-history-affected-count">${s.affected || 0} recalculated</span>`}
+            <button class="btn-action view" data-testid="commission-history-view-button" onclick="viewCommissionChange('${key}')"><i data-lucide="eye"></i> Details</button>
+            ${(!h.reverted && key === latestActiveKey) ? `<button class="btn-action edit" data-testid="commission-history-undo-button" onclick="undoCommissionChange('${key}')" title="Reverse this change and restore the previous commissions"><i data-lucide="undo-2"></i> Undo</button>` : ''}
+          </div>
+        </div>
+        <div class="mt-2 flex flex-wrap gap-1.5">${chips}</div>
+      </div>`;
+  }).join('');
+
+  refreshIcons();
+}
+
+async function viewCommissionChange(changeKey) {
+  const h = (commissionHistoryCache || {})[changeKey];
+  if (!h) { showToast('History entry not found', 'error'); return; }
+
+  const changes = Array.isArray(h.changes) ? h.changes : [];
+  const rows = changes.map((c, i) => `
+    <tr class="border-b border-gray-100">
+      <td class="py-1.5 px-2 text-xs text-gray-400">${i + 1}</td>
+      <td class="py-1.5 px-2 font-mono text-xs">${esc(c.orderId || c.pickupId || '—')}</td>
+      <td class="py-1.5 px-2 text-xs">${esc(c.model || '—')}</td>
+      <td class="py-1.5 px-2 text-xs capitalize">${esc(c.recordStatus || '—')}</td>
+      <td class="py-1.5 px-2 text-xs">${esc(c.pickupDate || '—')}</td>
+      <td class="py-1.5 px-2 text-xs">${esc(c.effectiveDate || '—')}</td>
+      <td class="py-1.5 px-2 text-xs text-right">${(c.previousPercent === null || c.previousPercent === undefined) ? esc(c.previousRateLabel || '—') : (c.previousPercent + '%')}</td>
+      <td class="py-1.5 px-2 text-xs text-right">${(c.newPercent === null || c.newPercent === undefined) ? esc(c.newRateLabel || '—') : (c.newPercent + '%')}</td>
+      <td class="py-1.5 px-2 text-xs text-right">${formatINR(c.previousCommission || 0)}</td>
+      <td class="py-1.5 px-2 text-xs text-right font-bold">${formatINR(c.newCommission || 0)}</td>
+    </tr>`).join('');
+
+  const s = h.summary || {};
+  await Swal.fire({
+    title: 'Recalculation Details',
+    width: 'min(980px, 97vw)',
+    html: `
+      <div class="text-left">
+        ${h.reverted ? `<p class="text-xs text-red-600 font-semibold mb-1" data-testid="commission-detail-reversed">Reversed on ${esc(h.revertedAt ? new Date(h.revertedAt).toLocaleString('en-IN') : '—')} — ${(h.revertedSummary && h.revertedSummary.restored) || 0} record(s) restored to their previous commission${(h.revertedSummary && h.revertedSummary.skipped) ? `, ${h.revertedSummary.skipped} left as they were` : ''}.</p>` : ''}
+        <p class="text-xs text-gray-500 mb-1">Structure effective <strong>${esc(h.effectiveDate || '—')}</strong> · saved ${h.changedAt ? new Date(h.changedAt).toLocaleString('en-IN') : '—'} by ${esc(h.changedByName || 'Admin')}</p>
+        <p class="text-xs text-gray-500 mb-3" data-testid="commission-detail-summary">Recalculated <strong>${s.affected || 0}</strong> record(s): unsold ${s.unsold || 0} · sold ${s.sold || 0} · returned ${s.returned || 0} · outside ₹0 × ${s.outside || 0} · no change ${s.unchanged || 0} · net commission change <strong>${formatINR(s.commissionDelta || 0)}</strong></p>
+        <div class="overflow-x-auto max-h-[60vh]">
+          <table class="w-full text-sm" data-testid="commission-detail-table">
+            <thead>
+              <tr class="bg-gray-50 border-b border-gray-100">
+                <th class="text-left py-2 px-2 text-[10px] font-bold text-gray-500 uppercase">#</th>
+                <th class="text-left py-2 px-2 text-[10px] font-bold text-gray-500 uppercase">Order</th>
+                <th class="text-left py-2 px-2 text-[10px] font-bold text-gray-500 uppercase">Model</th>
+                <th class="text-left py-2 px-2 text-[10px] font-bold text-gray-500 uppercase">Status</th>
+                <th class="text-left py-2 px-2 text-[10px] font-bold text-gray-500 uppercase">Pickup Date</th>
+                <th class="text-left py-2 px-2 text-[10px] font-bold text-gray-500 uppercase">Effective Date</th>
+                <th class="text-right py-2 px-2 text-[10px] font-bold text-gray-500 uppercase">Prev %</th>
+                <th class="text-right py-2 px-2 text-[10px] font-bold text-gray-500 uppercase">New %</th>
+                <th class="text-right py-2 px-2 text-[10px] font-bold text-gray-500 uppercase">Prev ₹</th>
+                <th class="text-right py-2 px-2 text-[10px] font-bold text-gray-500 uppercase">New ₹</th>
+              </tr>
+            </thead>
+            <tbody>${rows || '<tr><td colspan="10" class="py-4 text-center text-gray-400 text-sm">No records were affected</td></tr>'}</tbody>
+          </table>
+        </div>
+      </div>`,
+    confirmButtonText: 'Close',
+    confirmButtonColor: '#4f46e5'
+  });
+}
+
+window.undoCommissionChange  = undoCommissionChange;
+window.loadCommissionPage    = loadCommissionPage;
+window.previewCommissionImpact = previewCommissionImpact;
+window.saveCommissionConfig  = saveCommissionConfig;
+window.addCommissionSlabRow  = addCommissionSlabRow;
+window.removeCommissionSlabRow = removeCommissionSlabRow;
+window.viewCommissionChange  = viewCommissionChange;

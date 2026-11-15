@@ -1077,6 +1077,37 @@
                 </div>
             </div>
 
+            <!-- ===== 6.0: Purchase & Order Summary Cards ===== -->
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4" id="ordersSummaryCards">
+                <div class="glass rounded-xl p-3 shadow-sm border border-gray-100 text-center">
+                    <p class="text-xs text-gray-500 font-medium">Total Orders</p>
+                    <p class="text-lg font-bold text-gray-800" id="ordersSummaryTotalCount">0</p>
+                    <p class="text-[10px] text-gray-400 mt-0.5" id="ordersSummarySubtext">All records</p>
+                </div>
+                <div class="glass rounded-xl p-3 shadow-sm border border-gray-100 text-center">
+                    <p class="text-xs text-gray-500 font-medium">Total Purchase Value</p>
+                    <p class="text-lg font-bold text-indigo-600" id="ordersSummaryPurchaseTotal">₹0</p>
+                    <p class="text-[10px] text-gray-400 mt-0.5" id="ordersSummaryAvgPurchase">Avg: ₹0</p>
+                </div>
+                <div class="glass rounded-xl p-3 shadow-sm border border-gray-100 text-center">
+                    <p class="text-xs text-gray-500 font-medium">Total Commission</p>
+                    <p class="text-lg font-bold text-amber-600" id="ordersSummaryCommissionTotal">₹0</p>
+                    <p class="text-[10px] text-gray-400 mt-0.5" id="ordersSummaryCommRate">Est. payout</p>
+                </div>
+                <div class="glass rounded-xl p-3 shadow-sm border border-gray-100 text-center">
+                    <p class="text-xs text-gray-500 font-medium">Purchase Applied vs Remaining</p>
+                    <div class="flex items-center justify-center gap-1.5 mt-1">
+                        <span class="text-sm font-bold text-emerald-600" id="ordersSummaryAppliedPercent">0%</span>
+                        <span class="text-xs text-gray-400">/</span>
+                        <span class="text-xs font-semibold text-gray-500" id="ordersSummaryRemainingPercent">100%</span>
+                    </div>
+                    <div class="w-full bg-gray-100 rounded-full h-1.5 mt-1.5 overflow-hidden">
+                        <div id="ordersSummaryProgressBar" class="bg-emerald-500 h-1.5 rounded-full" style="width: 0%"></div>
+                    </div>
+                    <p class="text-[10px] text-gray-400 mt-1" id="ordersSummaryStockStatus">0 sold · 0 in stock</p>
+                </div>
+            </div>
+
             <!-- ===== 6.1: Filters & Search ===== -->
             <div class="glass rounded-2xl p-4 shadow-sm border border-gray-100 mb-4">
                 <div class="flex flex-wrap items-center gap-2">
@@ -1124,14 +1155,15 @@
                                 <th class="text-left py-3 px-4 text-xs font-bold text-gray-500 uppercase">Status</th>
                                 <th class="text-left py-3 px-4 text-xs font-bold text-gray-500 uppercase hidden sm:table-cell">Model</th>
                                 <th class="text-left py-3 px-4 text-xs font-bold text-gray-500 uppercase hidden md:table-cell">IMEI</th>
-                                <th class="text-left py-3 px-4 text-xs font-bold text-gray-500 uppercase hidden lg:table-cell">Value</th>
+                                <th class="text-left py-3 px-4 text-xs font-bold text-gray-500 uppercase hidden lg:table-cell">Purchase Price</th>
+                                <th class="text-left py-3 px-4 text-xs font-bold text-gray-500 uppercase hidden md:table-cell">Commission</th>
                                 <th class="text-left py-3 px-4 text-xs font-bold text-gray-500 uppercase hidden xl:table-cell">Customer</th>
                                 <th class="text-left py-3 px-4 text-xs font-bold text-gray-500 uppercase hidden sm:table-cell">Agent</th>
                                 <th class="text-left py-3 px-4 text-xs font-bold text-gray-500 uppercase">Actions</th>
                             </tr>
                         </thead>
                         <tbody id="ordersTableBody">
-                            <tr><td colspan="9"><div class="empty-state"><i data-lucide="inbox"></i><p class="text-sm font-medium">No orders found</p></div></td></tr>
+                            <tr><td colspan="10"><div class="empty-state"><i data-lucide="inbox"></i><p class="text-sm font-medium">No orders found</p></div></td></tr>
                         </tbody>
                     </table>
                 </div>
@@ -1352,6 +1384,14 @@
                             <tr><td colspan="13"><div class="empty-state"><i data-lucide="inbox"></i><p class="text-sm font-medium">No sales yet</p></div></td></tr>
                         </tbody>
                     </table>
+                </div>
+                <div class="flex items-center justify-between px-4 py-3 border-t border-gray-100 text-xs text-gray-500" id="salesPaginationBar">
+                    <span id="salesCountDisplay">0 sales</span>
+                    <div class="flex items-center gap-2">
+                        <button onclick="prevSalesPage()" class="px-3 py-1 rounded-lg bg-gray-100 hover:bg-gray-200 transition disabled:opacity-40" id="prevSalesPageBtn">← Prev</button>
+                        <span id="salesPageInfo">1 / 1</span>
+                        <button onclick="nextSalesPage()" class="px-3 py-1 rounded-lg bg-gray-100 hover:bg-gray-200 transition disabled:opacity-40" id="nextSalesPageBtn">Next →</button>
+                    </div>
                 </div>
             </div>
         </div>
