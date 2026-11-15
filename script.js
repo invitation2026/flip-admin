@@ -1220,21 +1220,46 @@ async function adminSaveDocNumber(which) {
 
   if (!isConfirmed) return;
 
+  const newValue = (v || '').trim();
+  if (newValue === String(cur || '').trim()) return;
+
   try {
-    await db.ref('pickups/' + detailOrderId).update({ [field]: (v || '').trim() });
+    const ref = db.ref('pickups/' + detailOrderId);
+    const now = new Date();
+    const result = await ref.transaction(current => {
+      if (!current) return;
+      const oldValue = current[field] === undefined || current[field] === null ? '' : String(current[field]);
+      const prior = Array.isArray(current.editHistory) ? current.editHistory : [];
+      const shifted = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
+      const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+      let hours = shifted.getUTCHours();
+      const ampm = hours >= 12 ? 'PM' : 'AM';
+      hours = hours % 12 || 12;
+      const editedAtIST = `${String(shifted.getUTCDate()).padStart(2, '0')}-${months[shifted.getUTCMonth()]}-${shifted.getUTCFullYear()}, ${String(hours).padStart(2, '0')}:${String(shifted.getUTCMinutes()).padStart(2, '0')}:${String(shifted.getUTCSeconds()).padStart(2, '0')} ${ampm} IST`;
+      return {
+        ...current,
+        [field]: newValue,
+        editHistory: prior.concat([{
+          editId: 'edit_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+          editedAt: now.toISOString(),
+          editedAtIST,
+          editedBy: 'Admin',
+          changes: [{ field, label, oldValue: oldValue.trim() || '—', newValue: newValue || '—' }]
+        }])
+      };
+    });
+    if (!result.committed) throw new Error('Order changed or was deleted before save completed');
 
-    invalidate('pickups');
-    showToast('✅ Updated', 'success');
+    invalidate('pickups', 'pending', 'deposits', 'returns', 'sales');
+    showToast('✅ Updated & History Saved', 'success');
 
-    const snap = await db.ref('pickups/' + detailOrderId).once('value');
-    const it = snap.val();
-
+    const it = result.snapshot.val();
     if (it) {
       editData = { ...it, id: detailOrderId };
       renderDetailView(it);
     }
 
-    loadOrders(true);
+    await refreshOrderRelated();
   } catch (e) {
     showToast('Update failed', 'error');
     console.error(e);
@@ -1866,6 +1891,7 @@ function renderOrdersTable() {
 }
 
 async function openSellModalFromOrders(orderId) {
+  sellReturnPageView = 'orders';
   let order = ordersById.get(orderId);
 
   if (!order) {
@@ -2538,7 +2564,11 @@ function exportSalesCSV() {
 // ================================================================
 // SELL MODAL
 // ================================================================
+let sellReturnPageView = null;
+let saleConfirmationInProgress = false;
+
 function openSellModal(orderId) {
+  sellReturnPageView = currentPageView || 'inventory';
   const order = inventoryList.find(item => item.id === orderId) || ordersById.get(orderId);
 
   if (!order) {
@@ -2568,6 +2598,12 @@ function openSellModalWithOrder(order) {
 
   const modal = $('sellModal');
   if (modal) modal.style.display = 'flex';
+
+  const confirmBtn = ($('sellConfirmBtn') || document.querySelector('#sellModal button[onclick="confirmSell()"]'));
+  if (confirmBtn) {
+    confirmBtn.disabled = false;
+    confirmBtn.innerHTML = '✅ Confirm Sale';
+  }
 
   refreshIcons();
 
@@ -2616,10 +2652,16 @@ function closeSellModal() {
   const modal = $('sellModal');
   if (modal) modal.style.display = 'none';
   sellOrderData = null;
+  const confirmBtn = ($('sellConfirmBtn') || document.querySelector('#sellModal button[onclick="confirmSell()"]'));
+  if (confirmBtn) {
+    confirmBtn.disabled = false;
+    confirmBtn.innerHTML = '✅ Confirm Sale';
+  }
 }
 
 async function confirmSell() {
-  if (!sellOrderData) return;
+  if (!sellOrderData || saleConfirmationInProgress) return;
+  saleConfirmationInProgress = true;
 
   const salePrice = parseFloat(getVal('sellSalePrice'));
   const buyerName = getVal('sellBuyerName').trim();
@@ -2627,11 +2669,13 @@ async function confirmSell() {
   const saleDate = getVal('sellSaleDate');
 
   if (!salePrice || salePrice <= 0) {
+    saleConfirmationInProgress = false;
     showToast('Valid sale price required', 'error');
     return;
   }
 
   if (!buyerName) {
+    saleConfirmationInProgress = false;
     showToast('Buyer name required', 'error');
     return;
   }
@@ -2665,7 +2709,16 @@ async function confirmSell() {
     cancelButtonText: 'Cancel'
   });
 
-  if (!confirm.isConfirmed) return;
+  if (!confirm.isConfirmed) {
+    saleConfirmationInProgress = false;
+    return;
+  }
+
+  const confirmBtn = ($('sellConfirmBtn') || document.querySelector('#sellModal button[onclick="confirmSell()"]'));
+  if (confirmBtn) {
+    confirmBtn.disabled = true;
+    confirmBtn.textContent = 'Completing Sale...';
+  }
 
   try {
     const saleTimestamp = new Date().toISOString();
@@ -2690,44 +2743,54 @@ async function confirmSell() {
       createdAt: Date.now()
     }]);
 
-    await db.ref('pickups/' + sellOrderData.id).update({
-      sold: true,
-      salePrice,
-      commission,
-      grossProfit,
-      finalNetProfit: finalProfit,
-      buyerName,
-      buyerContact: buyerContact || '',
-      saleDate,
-      saleTimestamp,
-      salesBy: 'admin',
-      salesByName: 'Admin',
-      // A re-sale clears any prior return/exchange state, otherwise the phone
-      // stays phantom-sold (sold:true + returned:true) and can never be returned again
-      returned: false,
-      returnId: null,
-      returnDate: null,
-      soldVia: null,
-      exchangeForReturnId: null,
-      exchangeForOrderId: null,
-      saleHistory
+    const saleRef = db.ref('pickups/' + sellOrderData.id);
+    const saleTransaction = await saleRef.transaction(current => {
+      if (!current || current.sold === true || current.status !== 'pickup') return;
+      if ((Number(current.value) || 0) !== (Number(sellOrderData.value) || 0)) return;
+      const latestHistory = Array.isArray(current.saleHistory) ? current.saleHistory : [];
+      return {
+        ...current,
+        sold: true,
+        salePrice,
+        commission,
+        grossProfit,
+        finalNetProfit: finalProfit,
+        buyerName,
+        buyerContact: buyerContact || '',
+        saleDate,
+        saleTimestamp,
+        salesBy: 'admin',
+        salesByName: 'Admin',
+        returned: false,
+        returnId: null,
+        returnDate: null,
+        soldVia: null,
+        exchangeForReturnId: null,
+        exchangeForOrderId: null,
+        saleHistory: latestHistory.concat([saleHistory[saleHistory.length - 1]])
+      };
     });
+    if (!saleTransaction.committed) throw new Error('This phone changed or is no longer available to sell. Reopen the sale screen and try again.');
 
-    invalidate('pickups');
+    invalidate('pickups', 'pending', 'deposits', 'returns', 'sales');
     showToast(`✅ Sold! Final Net Profit: ${formatINR(finalProfit)}`, 'success');
 
+    // Only after the Firebase write succeeds, close the sale/detail overlays
+    // and return to the screen from which the sale was opened.
     closeSellModal();
-
-    await Promise.allSettled([
-      loadInventory(true),
-      loadSales(true),
-      loadDashboard(true)
-    ]);
-
-    if (currentPageView === 'sales') applySalesFilters();
+    closeDetail();
+    const targetPage = sellReturnPageView || 'inventory';
+    sellReturnPageView = null;
+    saleConfirmationInProgress = false;
+    navigate(targetPage);
   } catch (e) {
+    saleConfirmationInProgress = false;
     console.error('Sale error:', e);
-    showToast('Error saving sale', 'error');
+    showToast(e.message && e.message.startsWith('This phone changed') ? e.message : 'Error saving sale', 'error');
+    if (confirmBtn) {
+      confirmBtn.disabled = false;
+      confirmBtn.innerHTML = '✅ Confirm Sale';
+    }
   }
 }
 
@@ -3091,6 +3154,12 @@ async function renderDetailView(item) {
       console.warn('History section skipped:', histErr);
     }
 
+    const editHistory = Array.isArray(item.editHistory) ? item.editHistory.slice().reverse() : [];
+    const editHistoryHtml = editHistory.length
+      ? editHistory.map(entry => `<div class="p-2 rounded-lg border border-indigo-100 bg-indigo-50/40 mb-1.5"><div class="text-[10px] font-semibold text-indigo-800 mb-1">${esc(entry.editedAtIST || entry.editedAt || '—')} · ${esc(entry.editedBy || 'Admin')}</div>${(Array.isArray(entry.changes) ? entry.changes : []).map(change => `<div class="grid grid-cols-[1fr_auto] gap-2 text-[11px] py-0.5"><span>${esc(change.label || change.field)}</span><span class="text-right"><span class="text-rose-600">${esc(change.oldValue || '—')}</span> → <span class="text-emerald-700 font-semibold">${esc(change.newValue || '—')}</span></span></div>`).join('')}</div>`).join('')
+      : '<p class="text-xs text-gray-400 italic">No edits recorded yet.</p>';
+    html += `<div class="mt-5 pt-4 border-t border-gray-100"><p class="text-xs font-bold text-gray-500 uppercase tracking-wide mb-2">🕘 Phone Edit History (${editHistory.length})</p><div class="max-h-[260px] overflow-y-auto">${editHistoryHtml}</div></div>`;
+
     content.innerHTML = html;
     refreshIcons();
     editData = { ...item };
@@ -3291,16 +3360,8 @@ async function revertSale(orderId) {
 }
 
 async function refreshOrderRelated() {
-  invalidate('pickups', 'pending');
-
-  await Promise.allSettled([
-    loadOrders(true),
-    loadPendingAdmin(true),
-    loadRejectedAdmin(true),
-    loadInventory(true),
-    loadSales(true),
-    loadDashboard(true)
-  ]);
+  invalidate('pickups', 'pending', 'deposits', 'returns', 'sales', 'outside_pickups');
+  await Promise.resolve(refreshCurrentPage(true));
 }
 
 // ================================================================
@@ -3655,8 +3716,16 @@ async function saveEdit() {
     }
   }
 
+  const effectivePickupYMD = datetimeVal ? getLocalYMD(new Date(datetimeVal)) : getPickupDateYMD(editData);
+  const commissionConfig = getConfigForDate(commissionVersionsCache, effectivePickupYMD);
+  const commissionRecord = { ...editData, status, previous_status: status === 'on_hold' ? (editData.previous_status || editData.status) : editData.previous_status };
+  const commission = isOutsidePickupItem(editData)
+    ? 0
+    : (commissionApplies(commissionRecord)
+        ? calculateCommission(Number(value) || 0, commissionConfig)
+        : 0);
+
   if (editData.sold) {
-    const commission = getItemCommission(editData, value);
     const grossProfit = salePrice - commission - value;
     const finalProfit = grossProfit - overheadPerPhone;
 
@@ -3670,30 +3739,12 @@ async function saveEdit() {
     updated.grossProfit = grossProfit;
     updated.finalNetProfit = finalProfit;
 
-    // Keep the active history entry in sync when the admin edits the sale
-    try {
-      const histSnap = await db.ref('pickups/' + detailOrderId + '/saleHistory').once('value');
-      const prevHist = histSnap.val();
+    // Historical sale events remain immutable; current financials are stored on the pickup.
+    updated.commission = commission;
+  }
 
-      if (Array.isArray(prevHist) && prevHist.length > 0) {
-        const saleHistory = prevHist.slice();
-        for (let i = saleHistory.length - 1; i >= 0; i--) {
-          if (saleHistory[i].status === 'active') {
-            saleHistory[i].salePrice = salePrice || 0;
-            saleHistory[i].commission = commission;
-            saleHistory[i].grossProfit = grossProfit;
-            saleHistory[i].finalNetProfit = finalProfit;
-            saleHistory[i].buyerName = buyer || '';
-            saleHistory[i].buyerContact = buyerContact || '';
-            saleHistory[i].saleDate = saleDate || '';
-            break;
-          }
-        }
-        updated.saleHistory = saleHistory;
-      }
-    } catch (histErr) {
-      console.warn('Could not sync saleHistory on edit:', histErr);
-    }
+  if (!editData.sold && (commissionApplies(commissionRecord) || isOutsidePickupItem(editData))) {
+    updated.commission = commission;
   }
 
   if (status === 'on_hold' && editData.status !== 'on_hold') {
@@ -3714,6 +3765,39 @@ async function saveEdit() {
     updated.reject_incentive_override = null;
   }
 
+  const changes = [];
+  const addChange = (field, label, before, after, currency = false) => {
+    const oldValue = before === undefined || before === null ? '' : String(before).trim();
+    const newValue = after === undefined || after === null ? '' : String(after).trim();
+    if (oldValue === newValue) return;
+    changes.push({ field, label,
+      oldValue: currency ? formatINR(Number(before) || 0) : (oldValue || '—'),
+      newValue: currency ? formatINR(Number(after) || 0) : (newValue || '—') });
+  };
+  addChange('orderId', 'Order ID', editData.orderId, orderId);
+  addChange('status', 'Status', editData.status, status);
+  addChange('phoneModel', 'Phone Model', editData.phoneModel, model);
+  addChange('imei', 'IMEI', editData.imei, imei);
+  addChange('imei2', 'IMEI 2', editData.imei2, imei2);
+  addChange('value', 'Purchase Price', editData.value, value, true);
+  addChange('customerName', 'Customer Name', editData.customerName, customer);
+  addChange('reason', 'Reason', editData.reason, reason);
+  addChange('ram', 'RAM', getRam(editData), ramVal);
+  addChange('storage', 'Storage', getStorage(editData), storageVal);
+  addChange('networkType', 'Network', editData.networkType, networkVal);
+  addChange('billNumber', 'Bill Number', editData.billNumber, billNumberVal);
+  addChange('aadhaarNumber', 'Aadhaar Number', editData.aadhaarNumber, aadhaarNumberVal);
+  if (datetimeVal) addChange('timestamp', 'Pickup Date & Time', editData.timestampIST || editData.timestamp, updated.timestampIST || updated.timestamp);
+  if (editData.sold) {
+    addChange('salePrice', 'Sale Price', editData.salePrice, salePrice, true);
+    addChange('buyerName', 'Buyer Name', editData.buyerName, buyer);
+    addChange('buyerContact', 'Buyer Contact', editData.buyerContact, buyerContact);
+    addChange('saleDate', 'Sale Date', editData.saleDate, saleDate);
+    addChange('grossProfit', 'Gross Profit', editData.grossProfit, updated.grossProfit, true);
+    addChange('finalNetProfit', 'Final Net Profit', editData.finalNetProfit, updated.finalNetProfit, true);
+  }
+  addChange('commission', 'Commission', editData.commission, commission, true);
+
   const confirm = await Swal.fire({
     title: 'Save Changes?',
     icon: 'question',
@@ -3733,9 +3817,35 @@ async function saveEdit() {
       return;
     }
 
-    await db.ref('pickups/' + detailOrderId).update(updated);
+    if (editData.outsidePickup === true) {
+      const outsideId = editData.orderId || detailOrderId;
+      const outsideUpdates = {};
+      ['orderId', 'status', 'phoneModel', 'imei', 'imei2', 'value', 'customerName', 'reason', 'ram', 'storage', 'ramStorage', 'networkType', 'billNumber', 'aadhaarNumber'].forEach(key => {
+        if (updated[key] !== undefined) outsideUpdates['outside_pickups/' + outsideId + '/' + key] = updated[key];
+      });
+      await db.ref().update(outsideUpdates);
+    }
 
-    invalidate('pickups');
+    const pickupRef = db.ref('pickups/' + detailOrderId);
+    const transactionResult = await pickupRef.transaction(current => {
+      if (!current) return;
+      const next = { ...current, ...updated };
+      if (changes.length > 0) {
+        const prior = Array.isArray(current.editHistory) ? current.editHistory : [];
+        const now = new Date();
+        const shifted = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
+        const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+        let hours = shifted.getUTCHours();
+        const ampm = hours >= 12 ? 'PM' : 'AM';
+        hours = hours % 12 || 12;
+        const stamp = `${String(shifted.getUTCDate()).padStart(2, '0')}-${months[shifted.getUTCMonth()]}-${shifted.getUTCFullYear()}, ${String(hours).padStart(2, '0')}:${String(shifted.getUTCMinutes()).padStart(2, '0')}:${String(shifted.getUTCSeconds()).padStart(2, '0')} ${ampm} IST`;
+        next.editHistory = prior.concat([{ editId: 'edit_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6), editedAt: now.toISOString(), editedAtIST: stamp, editedBy: 'Admin', changes }]);
+      }
+      return next;
+    });
+    if (!transactionResult.committed) throw new Error('Order changed or was deleted before save completed');
+
+    invalidate('pickups', 'pending', 'deposits', 'returns', 'sales');
     showToast('✅ Updated', 'success');
 
     isEditMode = false;
@@ -4094,15 +4204,20 @@ async function updateDepositStats() {
   const pickups = cache.pickups || await getData('pickups', false);
 
   Object.values(pickups).forEach(item => {
-    if (item.status === 'pickup') stockValue += item.value || 0;
-
-    if (item.status === 'pickup') {
+    if (
+      item &&
+      item.status === 'pickup' &&
+      item.outsidePickup !== true
+    ) {
+      stockValue += Number(item.value) || 0;
       totalCommission += getItemCommission(item);
     }
   });
 
+  const balance = total - stockValue - totalCommission;
+
   setText('depositStockValue', formatINR(stockValue));
-  setText('depositBalance', formatINR(total - stockValue));
+  setText('depositBalance', formatINR(balance));
   setText('depositCommission', formatINR(totalCommission));
 }
 
@@ -7917,11 +8032,36 @@ async function editOutsidePickup(pickupId) {
     }
 
     const updates = {};
+    const editChanges = [];
     Object.entries(result.value).forEach(([field, value]) => {
       updates[`outside_pickups/${pickupId}/${field}`] = value;
+      const before = pickup[field] === undefined || pickup[field] === null ? '' : String(pickup[field]).trim();
+      const after = value === undefined || value === null ? '' : String(value).trim();
+      if (before !== after) {
+        const labels = { phoneModel: 'Phone Model', imei: 'IMEI', value: 'Purchase Price', ram: 'RAM', storage: 'Storage', networkType: 'Network', customerName: 'Customer Name', rider: 'Rider', aadhaarNumber: 'Aadhaar Number', billNumber: 'Bill Number' };
+        editChanges.push({ field, label: labels[field] || field, oldValue: field === 'value' ? formatINR(Number(pickup[field]) || 0) : (before || '—'), newValue: field === 'value' ? formatINR(Number(value) || 0) : (after || '—') });
+      }
     });
     updates[`outside_pickups/${pickupId}/ramStorage`] =
       [result.value.ram, result.value.storage].filter(Boolean).join('/');
+
+    if (editChanges.length > 0) {
+      const now = new Date();
+      const priorOutsideHistory = Array.isArray(pickup.editHistory) ? pickup.editHistory : [];
+      const shifted = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
+      const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+      let hrs = shifted.getUTCHours();
+      const ampm = hrs >= 12 ? 'PM' : 'AM';
+      hrs = hrs % 12 || 12;
+      const editEntry = {
+        editId: 'edit_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+        editedAt: now.toISOString(),
+        editedAtIST: `${String(shifted.getUTCDate()).padStart(2, '0')}-${months[shifted.getUTCMonth()]}-${shifted.getUTCFullYear()}, ${String(hrs).padStart(2, '0')}:${String(shifted.getUTCMinutes()).padStart(2, '0')}:${String(shifted.getUTCSeconds()).padStart(2, '0')} ${ampm} IST`,
+        editedBy: 'Admin',
+        changes: editChanges
+      };
+      updates[`outside_pickups/${pickupId}/editHistory`] = priorOutsideHistory.concat([editEntry]);
+    }
 
     if (pickup.inventoryCreated === true) {
       const inventorySnap = await db.ref('pickups/' + pickupId).once('value');
@@ -7937,6 +8077,10 @@ async function editOutsidePickup(pickupId) {
       });
       updates[`pickups/${pickupId}/ramStorage`] =
         [result.value.ram, result.value.storage].filter(Boolean).join('/');
+      if (editChanges.length > 0) {
+        const inventoryHistory = Array.isArray(inventoryItem.editHistory) ? inventoryItem.editHistory : [];
+        updates[`pickups/${pickupId}/editHistory`] = inventoryHistory.concat([editEntry]);
+      }
     }
 
     await db.ref().update(updates);
@@ -8063,6 +8207,7 @@ async function viewOutsidePickup(pickupId) {
         </div>
         ${status === 'approved' ? `<div class="bg-green-50 border border-green-200 rounded-xl p-3 text-xs text-green-800"><strong>Approved</strong> — Added to Inventory. Approved at: ${esc(p.approvedAt ? new Date(p.approvedAt).toLocaleString('en-IN') : '—')}</div>` : ''}
         ${status === 'rejected' ? `<div class="bg-red-50 border border-red-200 rounded-xl p-3 text-xs text-red-800"><strong>Rejected</strong>${p.rejectReason ? ` — Reason: ${esc(p.rejectReason)}` : ''}</div>` : ''}
+        <div class="border-t border-gray-100 pt-3"><div class="text-[10px] font-bold text-gray-400 uppercase tracking-wide mb-2">Phone Edit History (${Array.isArray(p.editHistory) ? p.editHistory.length : 0})</div>${Array.isArray(p.editHistory) && p.editHistory.length ? p.editHistory.slice().reverse().map(entry => `<div class="p-2 rounded-lg border border-indigo-100 bg-indigo-50/40 mb-1.5"><div class="text-[10px] font-semibold text-indigo-800 mb-1">${esc(entry.editedAtIST || entry.editedAt || '—')} · ${esc(entry.editedBy || 'Admin')}</div>${(Array.isArray(entry.changes) ? entry.changes : []).map(change => `<div class="text-[11px] py-0.5">${esc(change.label || change.field)}: <span class="text-rose-600">${esc(change.oldValue || '—')}</span> → <span class="text-emerald-700 font-semibold">${esc(change.newValue || '—')}</span></div>`).join('')}</div>`).join('') : '<p class="text-xs text-gray-400 italic">No edits recorded yet.</p>'}</div>
       </div>`;
     const result = await Swal.fire({
       title: 'Outside Pickup Details',
