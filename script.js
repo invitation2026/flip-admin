@@ -137,36 +137,66 @@ function normalizeImei(value) {
   return String(value ?? '').replace(/\s+/g, '').trim();
 }
 
-async function findDuplicateImei(imei, excludeOrderId = null) {
-  const normalized = normalizeImei(imei);
-  if (!normalized) return null;
+async function findDuplicateImei(imei, excludeOrderId = null, ownOutsideKey = null) {
+  const requested = (Array.isArray(imei) ? imei : [imei])
+    .map(normalizeImei).filter(Boolean);
+  const normalized = [...new Set(requested)];
+  if (!normalized.length) return null;
 
   const [pickupsSnap, outsideSnap] = await Promise.all([
     db.ref('pickups').once('value'),
     db.ref('outside_pickups').once('value')
   ]);
+  const matches = item => [item && item.imei, item && item.imei2]
+    .map(normalizeImei).some(v => v && normalized.includes(v));
 
   const pickups = pickupsSnap.val() || {};
-  for (const [orderId, item] of Object.entries(pickups)) {
-    if (excludeOrderId && String(orderId) === String(excludeOrderId)) continue;
+  for (const [key, item] of Object.entries(pickups)) {
+    if (excludeOrderId && String(key) === String(excludeOrderId)) continue;
     if (!item || typeof item !== 'object') continue;
-    if ((item.status || '').toLowerCase() !== 'pickup') continue;
-    if (normalizeImei(item.imei) === normalized) {
-      return { source: 'pickups', orderId, item };
-    }
+    const status = String(item.status || '').toLowerCase();
+    const isPickupLedger = status === 'pickup' || (status === 'on_hold' && item.previous_status === 'pickup');
+    if (!isPickupLedger) continue;
+    if (matches(item)) return { source: 'pickups', orderId: key, item };
   }
 
   const outsidePickups = outsideSnap.val() || {};
-  for (const [orderId, item] of Object.entries(outsidePickups)) {
-    if (excludeOrderId && String(orderId) === String(excludeOrderId)) continue;
+  for (const [key, item] of Object.entries(outsidePickups)) {
+    if ((excludeOrderId && String(key) === String(excludeOrderId)) || (ownOutsideKey && String(key) === String(ownOutsideKey))) continue;
     if (!item || typeof item !== 'object') continue;
     const status = String(item.status || 'pending').toLowerCase();
     if (status === 'rejected') continue;
-    if (normalizeImei(item.imei) === normalized) {
-      return { source: 'outside_pickups', orderId, item };
+    if (matches(item)) return { source: 'outside_pickups', orderId: key, item };
+  }
+  return null;
+}
+
+async function findDuplicateOrderId(displayOrderId, excludePickupKey = null, ownOutsideKey = null) {
+  const target = String(displayOrderId || '').trim().toLowerCase();
+  if (!target) return null;
+  const [pickupsSnap, outsideSnap, pendingSnap] = await Promise.all([
+    db.ref('pickups').once('value'),
+    db.ref('outside_pickups').once('value'),
+    db.ref('pending').once('value')
+  ]);
+  for (const [key, item] of Object.entries(pickupsSnap.val() || {})) {
+    if (excludePickupKey && String(key) === String(excludePickupKey)) continue;
+    if (item && String(item.orderId || key).trim().toLowerCase() === target) {
+      return { source: 'pickups', key, item };
     }
   }
-
+  for (const [key, item] of Object.entries(outsideSnap.val() || {})) {
+    if (ownOutsideKey && String(key) === String(ownOutsideKey)) continue;
+    if (item && String(item.orderId || key).trim().toLowerCase() === target) {
+      return { source: 'outside_pickups', key, item };
+    }
+  }
+  for (const [key, item] of Object.entries(pendingSnap.val() || {})) {
+    if (excludePickupKey && String(key) === String(excludePickupKey)) continue;
+    if (item && String(item.orderId || key).trim().toLowerCase() === target) {
+      return { source: 'pending', key, item };
+    }
+  }
   return null;
 }
 
@@ -259,25 +289,33 @@ async function getData(node, force = false) {
 function getSoldValuation(item, overhead) {
   const purchase = Number(item.value) || 0;
   const outsidePickup = isOutsidePickupItem(item);
+  const isExchangeSale = isExchangeSaleArtifact(item);
   const commission = getItemCommission(item, purchase);
+  // Exchange hand-outs are inventory movements, not cash sales. Their sale
+  // event stays at ₹0, while their original pickup commission remains in the
+  // pickup/deposit ledger through getPickupCommission().
+  if (isExchangeSale) {
+    return { commission: 0, grossProfit: 0, finalNetProfit: 0, effectiveOverhead: 0 };
+  }
   const grossProfit = (Number(item.salePrice) || 0) - purchase - commission;
 
-  // Outside-pickup legacy snapshots included a commission deduction. Remove
-  // only that deduction while preserving the overhead already charged.
-  const hasStoredFinal = !outsidePickup && item.finalNetProfit !== undefined && item.finalNetProfit !== null;
+  // Preserve the overhead charged to this phone, but do not preserve an old
+  // final-profit snapshot that was calculated with a stale commission.
   const previousGross = Number(item.grossProfit);
   const previousFinal = Number(item.finalNetProfit);
-  const storedOverhead = Number.isFinite(previousGross) && Number.isFinite(previousFinal)
-    ? previousGross - previousFinal
-    : overhead;
-  const finalNetProfit = hasStoredFinal ? Number(item.finalNetProfit) : (grossProfit - (outsidePickup ? storedOverhead : overhead));
+  const hasExplicitOverhead = item.overheadPerPhone !== undefined
+    && item.overheadPerPhone !== null
+    && Number.isFinite(Number(item.overheadPerPhone));
+  const hasProfitSnapshot = item.grossProfit !== undefined && item.grossProfit !== null
+    && item.finalNetProfit !== undefined && item.finalNetProfit !== null
+    && Number.isFinite(previousGross) && Number.isFinite(previousFinal);
+  const snapshotOverhead = hasProfitSnapshot ? previousGross - previousFinal : NaN;
+  const effectiveOverhead = hasExplicitOverhead
+    ? Number(item.overheadPerPhone)
+    : (Number.isFinite(snapshotOverhead) ? snapshotOverhead : (Number(overhead) || 0));
+  const finalNetProfit = grossProfit - effectiveOverhead;
 
-  return {
-    commission,
-    grossProfit,
-    finalNetProfit,
-    effectiveOverhead: hasStoredFinal ? (grossProfit - finalNetProfit) : (outsidePickup ? storedOverhead : overhead)
-  };
+  return { commission, grossProfit, finalNetProfit, effectiveOverhead };
 }
 
 // ================================================================
@@ -288,77 +326,114 @@ function getSoldValuation(item, overhead) {
 // can show the full cycle without mutating old records.
 // ================================================================
 function buildDisplaySaleHistory(item) {
-  if (Array.isArray(item.saleHistory) && item.saleHistory.length > 0) {
-    if (!isOutsidePickupItem(item)) return item.saleHistory.slice();
-    const purchase = Number(item.value) || 0;
-    return item.saleHistory.map(entry => {
-      const salePrice = Number(entry.salePrice) || 0;
-      const grossProfit = salePrice - purchase;
-      const oldGross = Number(entry.grossProfit);
-      const oldFinal = Number(entry.finalNetProfit);
-      const overhead = Number.isFinite(oldGross) && Number.isFinite(oldFinal) ? oldGross - oldFinal : null;
-      return { ...entry, commission: 0, grossProfit,
-        ...(overhead !== null ? { finalNetProfit: grossProfit - overhead } : {}) };
-    });
+  const purchase = Number(item && item.value) || 0;
+  const outsidePickup = isOutsidePickupItem(item);
+  const pickupCommission = outsidePickup ? 0 : getPickupCommission(item, purchase);
+  const resolveEntry = entry => {
+    if (!entry) return entry;
+    // Reverted entries are immutable audit records. Active and returned sale
+    // events continue to follow the phone's original pickup-date policy.
+    if (entry.status === 'reverted') return entry;
+    const isExchangeEvent = entry.soldVia === 'exchange' || Number(entry.salePrice) === 0;
+    const commission = outsidePickup || isExchangeEvent ? 0 : pickupCommission;
+    const salePrice = Number(entry.salePrice) || 0;
+    const grossProfit = isExchangeEvent ? 0 : salePrice - purchase - commission;
+    const oldGross = Number(entry.grossProfit);
+    const oldFinal = Number(entry.finalNetProfit);
+    const hasOverhead = entry.overheadPerPhone !== undefined && entry.overheadPerPhone !== null
+      && Number.isFinite(Number(entry.overheadPerPhone));
+    const hasSnapshot = entry.grossProfit !== undefined && entry.grossProfit !== null
+      && entry.finalNetProfit !== undefined && entry.finalNetProfit !== null
+      && Number.isFinite(oldGross) && Number.isFinite(oldFinal);
+    const overhead = hasOverhead ? Number(entry.overheadPerPhone)
+      : (hasSnapshot ? oldGross - oldFinal : null);
+    return {
+      ...entry,
+      commission,
+      grossProfit,
+      ...(isExchangeEvent ? { finalNetProfit: 0 } : (overhead !== null ? { finalNetProfit: grossProfit - overhead } : {}))
+    };
+  };
+
+  if (Array.isArray(item && item.saleHistory) && item.saleHistory.length > 0) {
+    return item.saleHistory.map(resolveEntry);
   }
 
-  const value = Number(item.value) || 0;
-  const commission = getItemCommission(item, value);
-
-  // Currently sold → the live sale fields describe the active sale
-  if (item.sold === true && Number(item.salePrice)) {
+  const commission = outsidePickup ? 0 : getItemCommission(item, purchase);
+  // Currently sold → live sale fields describe the active sale.
+  if (item && item.sold === true && (Number(item.salePrice) || item.salePrice === 0)) {
     const salePrice = Number(item.salePrice) || 0;
+    const isExchangeEvent = isExchangeSaleArtifact(item);
+    const gross = isExchangeEvent ? 0 : salePrice - purchase - commission;
+    const oldGross = Number(item.grossProfit);
+    const oldFinal = Number(item.finalNetProfit);
+    const hasOverhead = item.overheadPerPhone !== undefined && item.overheadPerPhone !== null
+      && Number.isFinite(Number(item.overheadPerPhone));
+    const savedOverhead = item.grossProfit !== undefined && item.grossProfit !== null
+      && item.finalNetProfit !== undefined && item.finalNetProfit !== null
+      && Number.isFinite(oldGross) && Number.isFinite(oldFinal) ? oldGross - oldFinal : null;
+    const overhead = hasOverhead ? Number(item.overheadPerPhone) : savedOverhead;
     return [{
       saleId: 'legacy_sale_' + (item.saleTimestamp || item.timestamp || 0),
       salePrice,
       commission,
-      grossProfit: item.grossProfit !== undefined
-        ? (Number(item.grossProfit) || 0)
-        : (salePrice - value - commission),
-      finalNetProfit: item.finalNetProfit !== undefined && item.finalNetProfit !== null
-        ? Number(item.finalNetProfit)
-        : null,
+      grossProfit: gross,
+      finalNetProfit: isExchangeEvent ? 0 : (overhead === null ? null : gross - overhead),
       buyerName: item.buyerName || '',
       buyerContact: item.buyerContact || '',
       saleDate: item.saleDate || '',
       saleTimestamp: item.saleTimestamp || '',
       soldVia: item.soldVia || 'admin',
-      status: 'active',
-      returnedVia: null,
-      revertedAt: null,
+      status: 'active', returnedVia: null, revertedAt: null,
       createdAt: item.saleTimestamp ? new Date(item.saleTimestamp).getTime() : (item.timestamp || 0),
       isLegacyBackfill: true
     }];
   }
 
-  // Returned phone → the last-sale snapshot written when the return happened
-  if (item.returned === true && Number(item.lastSalePrice)) {
+  // Returned phone → the last-sale snapshot written when the return happened.
+  if (item && item.returned === true && Number(item.lastSalePrice)) {
     const salePrice = Number(item.lastSalePrice) || 0;
+    const isExchangeEvent = item.soldVia === 'exchange';
+    const saleCommission = outsidePickup || isExchangeEvent ? 0 : pickupCommission;
+    const gross = isExchangeEvent ? 0 : salePrice - purchase - saleCommission;
     return [{
       saleId: 'legacy_sale_' + (item.lastSaleTimestamp || item.timestamp || 0),
       salePrice,
-      commission,
-      grossProfit: salePrice - value - commission,
-      finalNetProfit: null,
-      buyerName: item.lastBuyerName || '',
-      buyerContact: '',
-      saleDate: item.lastSaleDate || '',
-      saleTimestamp: item.lastSaleTimestamp || '',
-      soldVia: 'admin',
-      status: 'returned',
-      returnedVia: item.returnId || null,
-      revertedAt: null,
+      commission: saleCommission,
+      grossProfit: gross,
+      finalNetProfit: isExchangeEvent ? 0 : null,
+      buyerName: item.lastBuyerName || '', buyerContact: '',
+      saleDate: item.lastSaleDate || '', saleTimestamp: item.lastSaleTimestamp || '',
+      soldVia: item.soldVia || 'admin', status: 'returned',
+      returnedVia: item.returnId || null, revertedAt: null,
       createdAt: item.lastSaleTimestamp ? new Date(item.lastSaleTimestamp).getTime() : (item.timestamp || 0),
       isLegacyBackfill: true
     }];
   }
-
   return [];
 }
 
 function buildDisplayReturnHistory(item, allReturns) {
+  const purchase = Number(item && item.value) || 0;
+  const outsidePickup = isOutsidePickupItem(item);
+  const pickupCommission = outsidePickup ? 0 : getPickupCommission(item, purchase);
   if (Array.isArray(item.returnHistory) && item.returnHistory.length > 0) {
-    return item.returnHistory.slice();
+    return item.returnHistory.map(entry => {
+      if (!entry || entry.status !== 'active') return entry;
+      const salePrice = Number(entry.salePriceAtReturn) || 0;
+      const linkedReturn = (allReturns || {})[entry.returnId] || {};
+      const isExchangeSale = (linkedReturn.originalSoldVia || entry.originalSoldVia) === 'exchange';
+      const saleCommission = isExchangeSale ? 0 : pickupCommission;
+      const oldGross = Number(entry.grossProfitAtReturn);
+      const oldFinal = Number(entry.finalNetProfitAtReturn);
+      const hasReturnProfitSnapshot = entry.grossProfitAtReturn !== undefined && entry.grossProfitAtReturn !== null
+        && entry.finalNetProfitAtReturn !== undefined && entry.finalNetProfitAtReturn !== null
+        && Number.isFinite(oldGross) && Number.isFinite(oldFinal);
+      const overhead = hasReturnProfitSnapshot ? oldGross - oldFinal : null;
+      const gross = isExchangeSale ? 0 : (salePrice - purchase - saleCommission);
+      return { ...entry, commissionAtReturn: saleCommission, pickupCommissionAtReturn: pickupCommission, grossProfitAtReturn: gross,
+        ...(isExchangeSale ? { finalNetProfitAtReturn: 0 } : (overhead !== null ? { finalNetProfitAtReturn: gross - overhead } : {})) };
+    });
   }
 
   const arr = [];
@@ -368,9 +443,8 @@ function buildDisplayReturnHistory(item, allReturns) {
     const pid = item.id || item.orderId;
     if (r.originalPickupId !== pid) return;
 
-    const commission = isOutsidePickupItem(item) ? 0 : ((r.originalCommission !== undefined && r.originalCommission !== null)
-      ? (Number(r.originalCommission) || 0)
-      : getItemCommission(item, Number(item.value) || 0));
+    const isExchangeSale = r.originalSoldVia === 'exchange' || item.soldVia === 'exchange';
+    const commission = outsidePickup ? 0 : (isExchangeSale ? 0 : pickupCommission);
 
     arr.push({
       returnId: r.returnId || r.id,
@@ -379,6 +453,7 @@ function buildDisplayReturnHistory(item, allReturns) {
       returnDate: r.returnDate || '',
       salePriceAtReturn: Number(r.originalSalePrice) || 0,
       commissionAtReturn: commission,
+      pickupCommissionAtReturn: pickupCommission,
       grossProfitAtReturn: r.originalGrossProfit !== undefined && r.originalGrossProfit !== null
         ? Number(r.originalGrossProfit)
         : null,
@@ -457,21 +532,23 @@ async function computeLiveOverheadPerPhone(force = false, prefetched = null) {
 
   // 2) Activity incentives (honours per-activity overrides)
   Object.values(data).forEach(item => {
-    if (!item || item.status === 'on_hold' || !item.agent) return;
+    if (!item || !item.agent) return;
+    const activityStatus = item.status === 'on_hold' ? item.previous_status : item.status;
+    if (item.status === 'on_hold' && activityStatus !== 'pickup' && activityStatus !== 'rejected') return;
 
     const u = users[item.agent];
     if (!u || (u.role || 'agent') !== 'agent') return;
 
-    if (item.status === 'pickup') {
+    if (activityStatus === 'pickup') {
       totalOverhead += getActivityIncentive(item, u, 'pickup');
-    } else if (item.status === 'rejected' && Boolean(item.incentive_approved)) {
+    } else if (activityStatus === 'rejected' && Boolean(item.incentive_approved)) {
       totalOverhead += getActivityIncentive(item, u, 'reject');
     }
   });
 
   let soldCount = 0;
   Object.values(data).forEach(item => {
-    if (item && item.status === 'pickup' && item.sold) soldCount++;
+    if (item && commissionApplies(item) && item.sold) soldCount++;
   });
 
   const result = soldCount > 0 ? totalOverhead / soldCount : 0;
@@ -648,7 +725,9 @@ function hasStoredCommission(item) {
 // orders carry no commission.
 function commissionApplies(item) {
   if (!item) return false;
-  return item.status === 'pickup' || (item.status === 'on_hold' && item.previous_status === 'pickup');
+  // Only live pickups count in stock / commission / balance. A phone put on
+  // HOLD is not counted anywhere (it comes back when it is un-held).
+  return item.status === 'pickup';
 }
 
 function pickupDateMissing(item) {
@@ -678,19 +757,66 @@ function getPhoneFinancials(item, purchaseOverride) {
   const purchase = Number(purchaseOverride !== undefined ? purchaseOverride : (item && item.value)) || 0;
   if (!commissionApplies(item)) return { purchase, commission: null, total: null, needsReview: false };
   if (commissionNeedsReview(item) && !hasStoredCommission(item)) return { purchase, commission: null, total: null, needsReview: true };
-  const commission = getItemCommission(item, purchase);
+  const commission = getPickupCommission(item, purchase);
   return { purchase, commission, total: purchase + commission, needsReview: commissionNeedsReview(item) };
 }
 
 // `versions` defaults to the loaded cache; the recalculation planner passes
 // the version list that was in force BEFORE the change being previewed.
+function isExchangeSaleArtifact(item) {
+  return !!item && item.sold === true && (
+    item.soldVia === 'exchange' || !!item.exchangeForReturnId || Number(item.salePrice) === 0
+  );
+}
+
+function getStoredPickupCommission(item) {
+  if (!item || typeof item !== 'object') return 0;
+  if (item.pickupCommission !== undefined && item.pickupCommission !== null && Number.isFinite(Number(item.pickupCommission))) {
+    return Number(item.pickupCommission) || 0;
+  }
+  return hasStoredCommission(item) ? (Number(item.commission) || 0) : 0;
+}
+
 function getItemCommission(item, fallbackPrice, versions) {
   if (!item || isOutsidePickupItem(item)) return 0;
-  if (hasStoredCommission(item)) return Number(item.commission);
+
+  // Exchange phones are deliberately booked at ₹0 commission. Do not apply
+  // the normal pickup-date slab to an exchange-sale artifact.
+  if (isExchangeSaleArtifact(item)) return 0;
+
   const pickupYMD = getPickupDateYMD(item);
-  if (!pickupYMD) return 0;   // no original pickup date → no guessed commission version
+  // Missing pickup date: never guess a version. Preserve a previously booked
+  // amount for display/review, otherwise leave the commission unresolved as ₹0.
+  if (!pickupYMD) return hasStoredCommission(item) ? Number(item.commission) : 0;
+
+  // IMPORTANT: a phone's date-version is authoritative. An old `commission`
+  // field may have been written by a previous sale flow or an earlier policy;
+  // it must not override the version that applies to the original pickup date.
   const price = fallbackPrice !== undefined ? fallbackPrice : item.value;
   return calculateCommission(Number(price) || 0, getConfigForDate(versions || commissionVersionsCache, pickupYMD));
+}
+
+// ----------------------------------------------------------------
+// PICKUP COMMISSION (balance-safe) — used by Deposits balance + Dashboard total
+//
+// Commission belongs to the PICKUP, not to the sale. Selling a phone (normal
+// sale, exchange hand-out, revert, return) must never move Commission /
+// Stock Value / Balance — only a new pickup may.
+//
+// getItemCommission() deliberately returns ₹0 for an exchange-sale artifact
+// (so the Sales page books a ₹0 sale). Totals that feed the balance must NOT
+// use that ₹0, otherwise the commission total drops the moment a phone is
+// handed out as an exchange and the balance jumps. This always resolves from
+// the phone's own pickup date + purchase price, whatever its sale state is.
+// ----------------------------------------------------------------
+function getPickupCommission(item, fallbackPrice) {
+  if (!item || isOutsidePickupItem(item)) return 0;
+  const pickupYMD = getPickupDateYMD(item);
+  // No valid pickup date → never guess a policy version. Preserve a stored
+  // pickup-specific amount when available (including legacy exchange records).
+  if (!pickupYMD) return getStoredPickupCommission(item);
+  const price = fallbackPrice !== undefined ? fallbackPrice : item.value;
+  return calculateCommission(Number(price) || 0, getConfigForDate(commissionVersionsCache, pickupYMD));
 }
 
 // ----------------------------------------------------------------
@@ -710,50 +836,32 @@ function planCommissionRecalc(oldVersions, candidate, pickups, returnsMap) {
   const changes = [];
   const counts = { affected: 0, unsold: 0, sold: 0, returned: 0, outside: 0, unchanged: 0, skipped: 0, needsReview: 0, beforeEffective: 0, futureDated: 0, superseded: 0 };
   const todayYMD = getTodayIST();
-  // The candidate is the newest version: stamp it so it wins same-day ties
-  // against an already-saved version with the same effective date.
-  const merged = sortCommissionVersions((oldVersions || []).concat([Object.assign({ createdAt: Date.now(), id: CANDIDATE_VERSION_ID }, candidate)]));
+  const merged = sortCommissionVersions((oldVersions || []).concat([
+    Object.assign({ createdAt: Date.now(), id: CANDIDATE_VERSION_ID }, candidate)
+  ]));
 
   Object.entries(pickups || {}).forEach(([id, item]) => {
-    if (!item || typeof item !== 'object') { counts.skipped++; return; }
-    if ((item.status || '') !== 'pickup') { counts.skipped++; return; }   // rejected / reschedule / on-hold carry no commission
-
-    if (isOutsidePickupItem(item)) { counts.outside++; return; }          // ₹0 by existing rule — untouched
-
-    // Exchange-sale artifacts are booked at ₹0 on purpose; a slab rule
-    // must never overwrite them
-    if (item.sold === true && (item.soldVia === 'exchange' || item.exchangeForReturnId || Number(item.salePrice) === 0)) {
-      counts.skipped++;
-      return;
-    }
+    if (!item || typeof item !== 'object' || !commissionApplies(item)) { counts.skipped++; return; }
+    if (isOutsidePickupItem(item)) { counts.outside++; return; }
 
     const value = Number(item.value) || 0;
     const pickupDate = getPickupDateYMD(item);
-    // Missing/invalid pickup date: leave the record untouched for review
     if (!pickupDate) { counts.needsReview++; return; }
-
-    // The effective date is a STARTING date. Nothing picked up before it is
-    // ever touched, and only pickups up to today are in range.
     if (pickupDate < candidate.effectiveDate) { counts.beforeEffective++; return; }
     if (pickupDate > todayYMD) { counts.futureDated++; return; }
 
     const oldConfig = getConfigForDate(oldVersions, pickupDate);
     const newConfig = getConfigForDate(merged, pickupDate);
-    // A later saved structure already governs this pickup — the candidate doesn't apply to it
     if (newConfig.id !== CANDIDATE_VERSION_ID) { counts.superseded++; return; }
-    let previousCommission = getItemCommission(item, value, oldVersions);
-    // A returned phone's booked commission lives on its return record
-    if (item.returned === true && item.returnId) {
-      const bookedRet = (returnsMap || {})[item.returnId];
-      if (bookedRet && bookedRet.originalCommission !== undefined && bookedRet.originalCommission !== null) {
-        previousCommission = Number(bookedRet.originalCommission) || 0;
-      }
-    }
-    const newCommission = calculateCommission(value, newConfig);
 
-    if (previousCommission === newCommission) { counts.unchanged++; return; }
+    const previousPickupCommission = calculateCommission(value, oldConfig);
+    const newPickupCommission = calculateCommission(value, newConfig);
+    if (previousPickupCommission === newPickupCommission) { counts.unchanged++; return; }
 
-    const recordStatus = item.returned === true ? 'returned' : (item.sold === true ? 'sold' : 'unsold');
+    const isReturned = item.returned === true;
+    const isSold = item.sold === true;
+    const recordStatus = isReturned ? 'returned' : (isSold ? 'sold' : 'unsold');
+    const isExchangeSale = isExchangeSaleArtifact(item) || (isSold && item.soldVia === 'exchange');
     const prevRate = rateInfoFor(oldConfig, value);
     const newRate = rateInfoFor(newConfig, value);
 
@@ -769,60 +877,68 @@ function planCommissionRecalc(oldVersions, candidate, pickups, returnsMap) {
       newPercent: newRate.percent,
       previousRateLabel: prevRate.label,
       newRateLabel: newRate.label,
-      previousCommission,
-      newCommission,
-      // an unsold phone normally resolves its commission live; if the record
-      // carries a stored amount it must be rewritten as well
-      storedOnRecord: recordStatus === 'unsold' && hasStoredCommission(item)
+      previousCommission: previousPickupCommission,
+      newCommission: newPickupCommission,
+      storedOnRecord: recordStatus !== 'unsold' || hasStoredCommission(item),
+      exchangeSale: isExchangeSale
     };
 
-    if (recordStatus === 'sold') {
-      // Recompute the sale's profit snapshots from the new commission,
-      // preserving the overhead this sale was already charged
+    if (recordStatus === 'sold' && !isExchangeSale) {
       const salePrice = Number(item.salePrice) || 0;
       const oldGross = Number(item.grossProfit);
       const oldFinal = Number(item.finalNetProfit);
-      const overhead = (Number.isFinite(oldGross) && Number.isFinite(oldFinal)) ? (oldGross - oldFinal) : (Number(overheadPerPhone) || 0);
-      const newGross = salePrice - value - newCommission;
-
+      const overhead = (Number.isFinite(oldGross) && Number.isFinite(oldFinal))
+        ? oldGross - oldFinal : (Number(item.overheadPerPhone) || Number(overheadPerPhone) || 0);
+      const newGross = salePrice - value - newPickupCommission;
       change.previousGrossProfit = Number.isFinite(oldGross) ? oldGross : null;
       change.previousFinalNetProfit = Number.isFinite(oldFinal) ? oldFinal : null;
       change.newGrossProfit = newGross;
       change.newFinalNetProfit = newGross - overhead;
-
-      // Keep the active sale-history entry in sync (mirrors what an admin
-      // sale edit writes); returned/reverted entries stay as booked
       if (Array.isArray(item.saleHistory)) {
         change.newSaleHistory = item.saleHistory.map(entry => (entry && entry.status === 'active')
-          ? Object.assign({}, entry, { commission: newCommission, grossProfit: newGross, finalNetProfit: newGross - overhead })
+          ? { ...entry, commission: newPickupCommission, grossProfit: newGross, finalNetProfit: newGross - overhead }
           : entry);
       }
     }
 
     if (recordStatus === 'returned') {
-      // Returned phones keep their stored return records — rewrite the
-      // original-sale financials there so the Returns page, return
-      // history and the detail modal all agree
       const ret = item.returnId ? ((returnsMap || {})[item.returnId] || null) : null;
-      const salePrice = Number((ret && ret.originalSalePrice !== undefined && ret.originalSalePrice !== null) ? ret.originalSalePrice : item.lastSalePrice) || 0;
-      const oldGross = ret ? Number(ret.originalGrossProfit) : NaN;
-      const oldFinal = ret ? Number(ret.originalFinalNetProfit) : NaN;
-      const overhead = (Number.isFinite(oldGross) && Number.isFinite(oldFinal)) ? (oldGross - oldFinal) : (Number(overheadPerPhone) || 0);
-      const newGross = salePrice - value - newCommission;
+      const originalSoldVia = (ret && ret.originalSoldVia) || item.soldVia || 'admin';
+      const returnIsExchange = originalSoldVia === 'exchange';
+      const salePrice = Number(ret && ret.originalSalePrice !== undefined ? ret.originalSalePrice : item.lastSalePrice) || 0;
+      const saleCommission = returnIsExchange ? 0 : newPickupCommission;
+      const oldReturnCommission = ret && ret.originalCommission !== undefined && ret.originalCommission !== null
+        ? (Number(ret.originalCommission) || 0) : (returnIsExchange ? 0 : previousPickupCommission);
+      const oldGross = ret && ret.originalGrossProfit !== undefined && ret.originalGrossProfit !== null
+        ? Number(ret.originalGrossProfit) : NaN;
+      const oldFinal = ret && ret.originalFinalNetProfit !== undefined && ret.originalFinalNetProfit !== null
+        ? Number(ret.originalFinalNetProfit) : NaN;
+      const overhead = (Number.isFinite(oldGross) && Number.isFinite(oldFinal))
+        ? oldGross - oldFinal : (Number(item.overheadPerPhone) || Number(overheadPerPhone) || 0);
+      const newGross = returnIsExchange ? 0 : salePrice - value - saleCommission;
+      const newFinal = returnIsExchange ? 0 : newGross - overhead;
 
       change.returnId = item.returnId || null;
-      change.previousCommission = (ret && ret.originalCommission !== undefined && ret.originalCommission !== null)
-        ? (Number(ret.originalCommission) || 0)
-        : previousCommission;
+      change.exchangeSale = returnIsExchange;
+      change.previousReturnOriginalCommission = oldReturnCommission;
+      change.newReturnOriginalCommission = saleCommission;
       change.previousGrossProfit = Number.isFinite(oldGross) ? oldGross : null;
       change.previousFinalNetProfit = Number.isFinite(oldFinal) ? oldFinal : null;
-      change.newReturnOriginalCommission = newCommission;
       change.newReturnOriginalGrossProfit = newGross;
-      change.newReturnOriginalFinalNetProfit = newGross - overhead;
-
+      change.newReturnOriginalFinalNetProfit = newFinal;
+      if (ret) {
+        change.previousOriginalPickupCommission = ret.originalPickupCommission === undefined || ret.originalPickupCommission === null
+          ? previousPickupCommission : (Number(ret.originalPickupCommission) || 0);
+      }
       if (Array.isArray(item.returnHistory)) {
         change.newReturnHistory = item.returnHistory.map(entry => (entry && entry.returnId === item.returnId && entry.status === 'active')
-          ? Object.assign({}, entry, { commissionAtReturn: newCommission, grossProfitAtReturn: newGross, finalNetProfitAtReturn: newGross - overhead })
+          ? { ...entry, commissionAtReturn: saleCommission, pickupCommissionAtReturn: newPickupCommission,
+              grossProfitAtReturn: newGross, finalNetProfitAtReturn: newFinal, originalSoldVia }
+          : entry);
+      }
+      if (Array.isArray(item.saleHistory)) {
+        change.newSaleHistory = item.saleHistory.map(entry => (entry && entry.returnedVia === item.returnId && entry.status === 'returned')
+          ? { ...entry, commission: saleCommission, grossProfit: newGross, finalNetProfit: newFinal }
           : entry);
       }
     }
@@ -832,10 +948,7 @@ function planCommissionRecalc(oldVersions, candidate, pickups, returnsMap) {
     changes.push(change);
   });
 
-  changes.sort((a, b) =>
-    String(a.pickupDate).localeCompare(String(b.pickupDate)) ||
-    String(a.orderId).localeCompare(String(b.orderId)));
-
+  changes.sort((a, b) => String(a.pickupDate).localeCompare(String(b.pickupDate)) || String(a.orderId).localeCompare(String(b.orderId)));
   return { changes, counts };
 }
 
@@ -1404,7 +1517,8 @@ async function ensureOutsidePickupCommissionsZero(pickups) {
         if (item.sold === true) {
           const purchase = Number(item.value) || 0;
           const sale = Number(item.salePrice) || 0;
-          const gross = sale - purchase;
+          const isExchangeEvent = item.soldVia === 'exchange' || !!item.exchangeForReturnId || Number(item.salePrice) === 0;
+          const gross = isExchangeEvent ? 0 : (sale - purchase);
           const oldGross = Number(item.grossProfit);
           const oldFinal = Number(item.finalNetProfit);
           const overhead = Number.isFinite(oldGross) && Number.isFinite(oldFinal)
@@ -1412,16 +1526,19 @@ async function ensureOutsidePickupCommissionsZero(pickups) {
             : (Number(overheadPerPhone) || 0);
           patch.grossProfit = gross;
           patch.profit = gross;
-          patch.finalNetProfit = gross - overhead;
+          // Exchange hand-outs are zero-value inventory movements, not cash
+          // sales. Keep every sale-profit surface at zero for that event.
+          patch.finalNetProfit = isExchangeEvent ? 0 : (gross - overhead);
           if (Array.isArray(item.saleHistory)) {
             patch.saleHistory = item.saleHistory.map(entry => {
               const entrySale = Number(entry && entry.salePrice) || 0;
-              const entryGross = entrySale - purchase;
+              const entryIsExchange = entry && (entry.soldVia === 'exchange' || Number(entry.salePrice) === 0);
+              const entryGross = entryIsExchange ? 0 : (entrySale - purchase);
               const prevGross = Number(entry && entry.grossProfit);
               const prevFinal = Number(entry && entry.finalNetProfit);
               const entryOverhead = Number.isFinite(prevGross) && Number.isFinite(prevFinal) ? prevGross - prevFinal : null;
               return { ...entry, commission: 0, grossProfit: entryGross,
-                ...(entryOverhead !== null ? { finalNetProfit: entryGross - entryOverhead } : {}) };
+                ...(entryIsExchange ? { finalNetProfit: 0 } : (entryOverhead !== null ? { finalNetProfit: entryGross - entryOverhead } : {})) };
             });
           }
         }
@@ -1430,7 +1547,7 @@ async function ensureOutsidePickupCommissionsZero(pickups) {
       const outsideRecords = new Map(Object.entries(pickups || {}).filter(([id, item]) =>
         item && (isOutsidePickupItem(item) || outsideIds.has(id) || outsideIds.has(String(item.orderId || '')))
       ));
-      Object.entries(returnsSnap.val() || {}).forEach(([returnId, ret]) => {
+      Object.entries(returnsData || {}).forEach(([returnId, ret]) => {
         if (!ret || !ret.originalPickupId) return;
         const pickup = outsideRecords.get(String(ret.originalPickupId));
         if (!pickup) return;
@@ -1439,9 +1556,12 @@ async function ensureOutsidePickupCommissionsZero(pickups) {
         const oldGross = Number(ret.originalGrossProfit);
         const oldFinal = Number(ret.originalFinalNetProfit);
         const oldOverhead = Number.isFinite(oldGross) && Number.isFinite(oldFinal) ? oldGross - oldFinal : null;
+        const returnedViaExchange = ret.originalSoldVia === 'exchange';
+        const returnGross = returnedViaExchange ? 0 : (sale - purchase);
         updates[`returns/${returnId}/originalCommission`] = 0;
-        updates[`returns/${returnId}/originalGrossProfit`] = sale - purchase;
-        if (oldOverhead !== null) updates[`returns/${returnId}/originalFinalNetProfit`] = sale - purchase - oldOverhead;
+        updates[`returns/${returnId}/originalPickupCommission`] = 0;
+        updates[`returns/${returnId}/originalGrossProfit`] = returnGross;
+        updates[`returns/${returnId}/originalFinalNetProfit`] = returnedViaExchange ? 0 : (oldOverhead !== null ? returnGross - oldOverhead : returnGross - (Number(overheadPerPhone) || 0));
       });
       if (Object.keys(updates).length) await db.ref().update(updates);
     } catch (error) {
@@ -1481,19 +1601,22 @@ async function loadDashboard(force = false) {
       total++;
       if (item.status === 'on_hold') return;
 
+      const ledgerPickup = commissionApplies(item);
       const commission = getItemCommission(item);
 
-      if (item.status === 'pickup') {
-        totalCommission += commission;
+      if (ledgerPickup) {
+        // Sale-neutral total (exchange-sold phones keep their pickup commission)
+        totalCommission += getPickupCommission(item);
         pickupCount++;
 
         if (item.sold) {
           soldCount++;
-          const netRevenue = (item.salePrice || 0) - commission;
-          revenue += netRevenue;
-          // Same gross-profit rule as the Sales page — do not prefer the stored
-          // `profit` here, or the two pages disagree on legacy records
-          profit += netRevenue - (item.value || 0);
+          if (!isExchangeSaleArtifact(item)) {
+            const netRevenue = (item.salePrice || 0) - commission;
+            revenue += netRevenue;
+            // Same gross-profit rule as the Sales page.
+            profit += netRevenue - (item.value || 0);
+          }
         } else {
           unsoldCount++;
           totalStockValue += item.value || 0;
@@ -1532,7 +1655,7 @@ async function loadDashboard(force = false) {
 
     let finalNetProfit = 0;
     Object.values(pickups).forEach(item => {
-      if (!item || item.status !== 'pickup' || !item.sold) return;
+      if (!item || !commissionApplies(item) || !item.sold) return;
       finalNetProfit += getSoldValuation(item, liveOverheadPerPhone).finalNetProfit;
     });
 
@@ -1789,7 +1912,7 @@ function updateOrdersSummary() {
     const val = Number(item.value) || 0;
     purchaseTotal += val;
     if (commissionApplies(item)) {
-      commissionTotal += getItemCommission(item, val);
+      commissionTotal += getPickupCommission(item, val);
     }
     if (item.sold) soldCount++;
     else if (item.status === 'pickup') inStockCount++;
@@ -1847,7 +1970,7 @@ function renderOrdersTable() {
     const num = start + idx + 1;
     const orderDate = formatOrderDateDisplay(item);
     const purchase = Number(item.value) || 0;
-    const commission = commissionApplies(item) ? getItemCommission(item, purchase) : null;
+    const commission = commissionApplies(item) ? getPickupCommission(item, purchase) : null;
     const commHtml = commission !== null ? commissionDisplayHtml(item, commission) : '—';
 
     html += `
@@ -2235,7 +2358,7 @@ function applyInventorySearch() {
   const sorters = {
     price_desc: (a, b) => (Number(b.value) || 0) - (Number(a.value) || 0),
     price_asc:  (a, b) => (Number(a.value) || 0) - (Number(a.value) || 0),
-    comm_desc:  (a, b) => getItemCommission(b) - getItemCommission(a),
+    comm_desc:  (a, b) => getPickupCommission(b) - getPickupCommission(a),
     oldest:     (a, b) => (toMs(a.timestamp) || BIG) - (toMs(b.timestamp) || BIG),
     newest:     (a, b) => (toMs(b.timestamp) || 0) - (toMs(a.timestamp) || 0)
   };
@@ -2279,7 +2402,7 @@ function renderInventoryTable() {
   let html = '';
 
   filteredInventory.forEach((item, idx) => {
-    const commission = getItemCommission(item);
+    const commission = getPickupCommission(item);
 
     html += `
       <tr class="order-row border-b border-gray-50">
@@ -2327,7 +2450,7 @@ async function loadSales(force = false) {
     overheadPerPhone = await computeLiveOverheadPerPhone(force, { data, users, allAttendance });
 
     salesList = Object.entries(data)
-      .filter(([_, item]) => item.sold === true && item.status !== 'on_hold')
+      .filter(([_, item]) => item.sold === true)
       .map(([id, item]) => ({
         id,
         ...item,
@@ -2409,14 +2532,14 @@ function updateSalesSummary() {
 
   filteredSales.forEach(item => {
     const purchase = item.value || 0;
-    const c = getItemCommission(item, purchase);
+    const c = item.commission !== undefined ? getItemCommission(item, purchase) : getItemCommission(item, purchase);
 
-    revenue += (item.salePrice || 0) - c;
+    revenue += isExchangeSaleArtifact(item) ? 0 : ((item.salePrice || 0) - c);
 
-    const gp = item.grossProfit !== undefined ? item.grossProfit : (item.salePrice - c - purchase);
+    const gp = isExchangeSaleArtifact(item) ? 0 : (item.grossProfit !== undefined ? item.grossProfit : (item.salePrice - c - purchase));
     grossProfitTotal += gp || 0;
 
-    const fp = item.finalNetProfit !== undefined ? item.finalNetProfit : (gp - overheadPerPhone);
+    const fp = isExchangeSaleArtifact(item) ? 0 : (item.finalNetProfit !== undefined ? item.finalNetProfit : (gp - overheadPerPhone));
     finalProfitTotal += fp || 0;
   });
 
@@ -2477,10 +2600,11 @@ function renderSalesTable() {
 
   pageItems.forEach((item, idx) => {
     const purchase = item.value || 0;
-    const commission = getItemCommission(item, purchase);
-    const grossProfit = item.grossProfit !== undefined ? item.grossProfit : (item.salePrice - commission - purchase);
+    const saleEventCommission = getItemCommission(item, purchase);
+    const pickupCommission = getPickupCommission(item, purchase);
+    const grossProfit = isExchangeSaleArtifact(item) ? 0 : (item.grossProfit !== undefined ? item.grossProfit : (item.salePrice - saleEventCommission - purchase));
     const hasStoredFinal = item.finalNetProfit !== undefined && item.finalNetProfit !== null;
-    const finalProfit = hasStoredFinal ? Number(item.finalNetProfit) : (grossProfit - overheadPerPhone);
+    const finalProfit = isExchangeSaleArtifact(item) ? 0 : (hasStoredFinal ? Number(item.finalNetProfit) : (grossProfit - overheadPerPhone));
     const rowOverhead = hasStoredFinal ? (grossProfit - finalProfit) : overheadPerPhone;
     const profitClass = finalProfit >= 0 ? 'profit-green' : 'profit-red';
 
@@ -2492,7 +2616,7 @@ function renderSalesTable() {
         <td class="py-3 px-4 hidden md:table-cell font-mono text-xs text-gray-500">${esc(item.imei || '—')}</td>
         <td class="py-3 px-4 text-gray-600">${formatINR(purchase)}</td>
         <td class="py-3 px-4 font-bold text-gray-800">${formatINR(item.salePrice || 0)}</td>
-        <td class="py-3 px-4"><span class="commission-badge">${commissionDisplayHtml(item, commission)}</span></td>
+        <td class="py-3 px-4"><span class="commission-badge">${commissionDisplayHtml(item, pickupCommission)}</span></td>
         <td class="py-3 px-4 font-bold text-indigo-600">${formatINR(grossProfit)}</td>
         <td class="py-3 px-4 text-amber-600 font-semibold">${formatINR(rowOverhead)}</td>
         <td class="py-3 px-4 font-bold ${profitClass}">${formatINR(finalProfit)}</td>
@@ -2518,12 +2642,13 @@ function exportSalesCSV() {
     return;
   }
 
-  const headers = ['Order ID', 'Model', 'IMEI', 'Purchase Price', 'Sale Price', 'Commission', 'Gross Profit', 'Overhead/Phone', 'Final Net Profit', 'Buyer', 'Buyer Contact', 'Sale Date', 'Agent'];
+  const headers = ['Order ID', 'Model', 'IMEI', 'Purchase Price', 'Sale Price', 'Pickup Commission', 'Gross Profit', 'Overhead/Phone', 'Final Net Profit', 'Buyer', 'Buyer Contact', 'Sale Date', 'Agent'];
 
   const rows = filteredSales.map(item => {
     const purchase = item.value || 0;
-    const c = getItemCommission(item, purchase);
-    const gp = item.grossProfit !== undefined ? item.grossProfit : (item.salePrice - c - purchase);
+    const c = getPickupCommission(item, purchase);
+    const saleEventCommission = getItemCommission(item, purchase);
+    const gp = isExchangeSaleArtifact(item) ? 0 : (item.grossProfit !== undefined ? item.grossProfit : (item.salePrice - saleEventCommission - purchase));
     const fp = item.finalNetProfit !== undefined ? item.finalNetProfit : (gp - overheadPerPhone);
 
     return [
@@ -2680,10 +2805,14 @@ async function confirmSell() {
     return;
   }
 
+  // Commission must resolve against loaded versions, or a sale could freeze a
+  // default-rate commission and shift the balance.
+  await ensureCommissionVersions(false);
+
   const purchasePrice = sellOrderData.value || 0;
-  const commission = getItemCommission(sellOrderData, purchasePrice);
-  const grossProfit = salePrice - purchasePrice - commission;
-  const finalProfit = grossProfit - overheadPerPhone;
+  let commission = getItemCommission(sellOrderData, purchasePrice);
+  let grossProfit = salePrice - purchasePrice - commission;
+  let finalProfit = grossProfit - overheadPerPhone;
 
   const confirm = await Swal.fire({
     title: 'Confirm Sale',
@@ -2732,6 +2861,7 @@ async function confirmSell() {
       commission,
       grossProfit,
       finalNetProfit: finalProfit,
+      overheadPerPhone,
       buyerName,
       buyerContact: buyerContact || '',
       saleDate,
@@ -2744,17 +2874,39 @@ async function confirmSell() {
     }]);
 
     const saleRef = db.ref('pickups/' + sellOrderData.id);
+    let committedSaleFinancials = null;
     const saleTransaction = await saleRef.transaction(current => {
+      // Firebase may first call this updater with null before the server value
+      // is available. Returning it unchanged lets the SDK retry with live data.
+      if (current === null) return current;
       if (!current || current.sold === true || current.status !== 'pickup') return;
       if ((Number(current.value) || 0) !== (Number(sellOrderData.value) || 0)) return;
+      if (getPickupDateYMD(current) !== getPickupDateYMD(sellOrderData)) return;
+
+      const currentCommission = getItemCommission(current, purchasePrice);
+      const currentGrossProfit = salePrice - purchasePrice - currentCommission;
+      const currentFinalProfit = currentGrossProfit - overheadPerPhone;
+      committedSaleFinancials = {
+        commission: currentCommission,
+        grossProfit: currentGrossProfit,
+        finalNetProfit: currentFinalProfit
+      };
       const latestHistory = Array.isArray(current.saleHistory) ? current.saleHistory : [];
+      const saleEvent = Object.assign({}, saleHistory[saleHistory.length - 1], {
+        commission: currentCommission,
+        grossProfit: currentGrossProfit,
+        finalNetProfit: currentFinalProfit,
+        overheadPerPhone
+      });
       return {
         ...current,
         sold: true,
         salePrice,
-        commission,
-        grossProfit,
-        finalNetProfit: finalProfit,
+        commission: currentCommission,
+        grossProfit: currentGrossProfit,
+        finalNetProfit: currentFinalProfit,
+        profit: currentGrossProfit,
+        overheadPerPhone,
         buyerName,
         buyerContact: buyerContact || '',
         saleDate,
@@ -2767,13 +2919,23 @@ async function confirmSell() {
         soldVia: null,
         exchangeForReturnId: null,
         exchangeForOrderId: null,
-        saleHistory: latestHistory.concat([saleHistory[saleHistory.length - 1]])
+        saleHistory: latestHistory.concat([saleEvent])
       };
     });
-    if (!saleTransaction.committed) throw new Error('This phone changed or is no longer available to sell. Reopen the sale screen and try again.');
+    if (!saleTransaction.committed || !saleTransaction.snapshot || !saleTransaction.snapshot.val()
+        || saleTransaction.snapshot.val().sold !== true) {
+      throw new Error('This phone changed or is no longer available to sell. Reopen the sale screen and try again.');
+    }
+    if (committedSaleFinancials) {
+      commission = committedSaleFinancials.commission;
+      // Sale confirmation uses the values calculated from the current Firebase
+      // record, not a stale copy held by the open modal.
+      grossProfit = committedSaleFinancials.grossProfit;
+      finalProfit = committedSaleFinancials.finalNetProfit;
+    }
 
     invalidate('pickups', 'pending', 'deposits', 'returns', 'sales');
-    showToast(`✅ Sold! Final Net Profit: ${formatINR(finalProfit)}`, 'success');
+    showToast(`✅ Sold! Final Net Profit: ${formatINR(committedSaleFinancials ? committedSaleFinancials.finalNetProfit : finalProfit)}`, 'success');
 
     // Only after the Firebase write succeeds, close the sale/detail overlays
     // and return to the screen from which the sale was opened.
@@ -2930,7 +3092,7 @@ async function renderDetailView(item) {
     if (item.sold) {
       saleHtml = `
         <div class="detail-item"><div class="label">Sale Price</div><div class="value green">${formatINR(item.salePrice || 0)}</div></div>
-        <div class="detail-item"><div class="label">Commission</div><div class="value amber">${commissionDisplay}</div></div>
+        <div class="detail-item"><div class="label">Sale-event Commission</div><div class="value amber">${commissionDisplay}</div></div>
         <div class="detail-item"><div class="label">Gross Profit</div><div class="value ${profitClass}">${grossProfitDisplay}</div></div>
         <div class="detail-item"><div class="label">Overhead / Phone</div><div class="value">${overheadDisplay}</div></div>
         <div class="detail-item"><div class="label">Final Net Profit</div><div class="value ${finalProfitClass}">${finalProfitDisplay}</div></div>
@@ -3117,7 +3279,7 @@ async function renderDetailView(item) {
                 </div>
                 <div class="grid grid-cols-2 gap-1 text-[11px]">
                   <span>Price: <strong>${formatINR(d.salePrice || 0)}</strong></span>
-                  <span>Commission: <strong class="text-amber-700">${formatINR(d.commission || 0)}</strong></span>
+                  <span>Sale-event Commission: <strong class="text-amber-700">${formatINR(d.commission || 0)}</strong></span>
                   <span class="col-span-2">Buyer: <strong>${esc(d.buyerName || '—')}</strong></span>
                 </div>
               </div>`;
@@ -3279,6 +3441,17 @@ async function revertSale(orderId) {
   if (!confirm.isConfirmed) return;
 
   try {
+    const currentPickupSnap = await db.ref('pickups/' + targetId).once('value');
+    const currentPickup = currentPickupSnap.val();
+    if (!currentPickup || currentPickup.sold !== true || currentPickup.returnProcessingId) {
+      showToast('This phone is no longer sold or is currently processing a return', 'error');
+      return;
+    }
+    if (currentPickup.soldVia === 'exchange' && currentPickup.exchangeForReturnId) {
+      showToast('This is an exchange hand-out. Undo it from the linked Return record so both phones stay synchronized.', 'error', 5500);
+      return;
+    }
+    const commissionToPreserve = getPickupCommission(currentPickup, Number(currentPickup.value) || 0);
     const histSnap = await db.ref('pickups/' + targetId + '/saleHistory').once('value');
     const prevHist = histSnap.val();
     const saleHistory = Array.isArray(prevHist) ? prevHist.slice() : [];
@@ -3336,7 +3509,7 @@ async function revertSale(orderId) {
       grossProfit: null,
       finalNetProfit: null,
       profit: null,
-      commission: null,
+      commission: commissionToPreserve,
       // Clear any return/exchange state so a reverted phone can be sold and
       // returned normally again instead of being stuck as a phantom return
       returned: false,
@@ -3408,7 +3581,7 @@ function toggleEditMode() {
 
   let html = `
     <div class="space-y-4">
-      <div><label class="edit-label">Order ID</label><input type="text" id="edit-orderId" value="${item.orderId || item.id || ''}" class="edit-field" readonly style="background:#f1f5f9;cursor:not-allowed;"></div>
+      <div><label class="edit-label">Order ID (display only; Firebase record key stays fixed)</label><input type="text" id="edit-orderId" value="${esc(item.orderId || item.id || '')}" class="edit-field" maxlength="120" autocomplete="off"></div>
 
       <div><label class="edit-label">Status</label>
         <select id="edit-status" class="status-select">
@@ -3476,7 +3649,7 @@ function toggleEditMode() {
     </div>
   `;
 
-  if (item.sold) {
+  if (item.sold && !isExchangeSaleArtifact(item)) {
     html += `
       <div class="border-t pt-3">
         <p class="font-bold">Sale Details</p>
@@ -3627,256 +3800,342 @@ function cancelEdit() {
 // SAVE EDIT
 // ================================================================
 async function saveEdit() {
-  if (!detailOrderId) {
-    showToast('No order selected', 'error');
-    return;
-  }
-
+  if (!detailOrderId || !editData) { showToast('No order selected', 'error'); return; }
+  const firebaseKey = String(detailOrderId);
   const orderId = getVal('edit-orderId').trim();
   const status = getVal('edit-status');
   const model = getVal('edit-model').trim();
   const imei = getVal('edit-imei').trim();
   const imei2 = getVal('edit-imei2').trim();
-  const value = parseFloat(getVal('edit-value')) || 0;
+  const value = Number(getVal('edit-value')) || 0;
   const customer = getVal('edit-customer').trim();
   const reason = getVal('edit-reason').trim();
   const ramVal = getVal('edit-ram') || '';
   const storageVal = getVal('edit-storage') || '';
   const networkVal = getVal('edit-network') || '';
   const datetimeVal = getVal('edit-datetime');
-  const salePrice = parseFloat(getVal('edit-salePrice')) || 0;
-  const buyer = getVal('edit-buyer').trim() || '';
-  const buyerContact = getVal('edit-buyerContact').trim() || '';
+  const salePrice = Number(getVal('edit-salePrice')) || 0;
+  const buyer = getVal('edit-buyer').trim();
+  const buyerContact = getVal('edit-buyerContact').trim();
   const saleDate = getVal('edit-saleDate') || '';
 
-  if (!orderId) {
-    showToast('Order ID required', 'error');
+  if (!orderId) { showToast('Order ID required', 'error'); return; }
+  if (!['pickup', 'rejected', 'reschedule', 'on_hold'].includes(status)) { showToast('Invalid status', 'error'); return; }
+  if (normalizeImei(imei) && normalizeImei(imei) === normalizeImei(imei2)) {
+    showToast('IMEI 1 and IMEI 2 cannot be identical', 'error'); return;
+  }
+  const isAlreadyOwnedPickup = editData.status === 'pickup'
+    || (editData.status === 'on_hold' && editData.previous_status === 'pickup');
+  if (isAlreadyOwnedPickup && !['pickup', 'on_hold'].includes(status)) {
+    showToast('A completed pickup is already your inventory. Keep it as Pickup/Hold; do not change it to Rejected or Pending.', 'error', 5000);
     return;
   }
-
-  // Pickup date & time can never be missing: keep a valid existing one, or
-  // require a valid new one. Nothing is ever defaulted to today.
-  if (datetimeVal) {
-    const chosen = new Date(datetimeVal);
-    if (isNaN(chosen.getTime()) || chosen.getFullYear() < 2000) {
-      showToast('Enter a valid pickup date & time', 'error');
+  if (editData.sold === true || editData.returned === true) {
+    const validUnderlyingStatus = status === 'pickup' || (status === 'on_hold' && (editData.previous_status === 'pickup' || editData.status === 'pickup'));
+    if (!validUnderlyingStatus) {
+      showToast('Sold/returned pickup records must remain Pickup or Hold. Use Sale Revert/Return actions for lifecycle changes.', 'error');
       return;
     }
+  }
+
+  let chosenDate = null;
+  if (datetimeVal) {
+    chosenDate = new Date(datetimeVal);
+    if (isNaN(chosenDate.getTime()) || chosenDate.getFullYear() < 2000) {
+      showToast('Enter a valid pickup date & time', 'error'); return;
+    }
   } else if (!getPickupDateYMD(editData)) {
-    showToast('This record has no valid pickup date — set the Date & Time before saving', 'error');
-    return;
+    showToast('This record has no valid pickup date — set Date & Time before saving', 'error'); return;
   }
 
   const billNumberVal = getVal('edit-billNumber').trim();
   const aadhaarNumberVal = getVal('edit-aadhaarNumber').trim();
-
-  let updated = {
-    orderId,
-    status,
-    phoneModel: model || '',
-    imei: imei || '',
-    imei2: imei2 || '',
-    value: value || 0,
-    customerName: customer || '',
-    reason: reason || '',
-    ram: ramVal,
-    storage: storageVal,
-    ramStorage: (ramVal && storageVal) ? (ramVal + '/' + storageVal) : (ramVal || storageVal || ''),
-    networkType: networkVal,
-    billNumber: billNumberVal,
-    aadhaarNumber: aadhaarNumberVal,
-    timestamp: editData.timestamp,
-    timestampIST: editData.timestampIST || ''
-  };
-
-  if (datetimeVal) {
-    const d = new Date(datetimeVal);
-
-    if (!isNaN(d)) {
-      updated.timestamp = d.toISOString();
-
-      const istOffset = 5.5 * 60 * 60 * 1000;
-      const istTime = new Date(d.getTime() + istOffset);
-
-      const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-
-      const dd = String(istTime.getUTCDate()).padStart(2, '0');
-      const mmm = months[istTime.getUTCMonth()];
-      const yyyy = istTime.getUTCFullYear();
-
-      let hours = istTime.getUTCHours();
-      const minutes = String(istTime.getUTCMinutes()).padStart(2, '0');
-      const seconds = String(istTime.getUTCSeconds()).padStart(2, '0');
-      const ampm = hours >= 12 ? 'PM' : 'AM';
-
-      hours = hours % 12 || 12;
-      const hh = String(hours).padStart(2, '0');
-
-      updated.timestampIST = `${dd}-${mmm}-${yyyy}, ${hh}:${minutes}:${seconds} ${ampm} IST`;
-    }
-  }
-
-  const effectivePickupYMD = datetimeVal ? getLocalYMD(new Date(datetimeVal)) : getPickupDateYMD(editData);
-  const commissionConfig = getConfigForDate(commissionVersionsCache, effectivePickupYMD);
-  const commissionRecord = { ...editData, status, previous_status: status === 'on_hold' ? (editData.previous_status || editData.status) : editData.previous_status };
-  const commission = isOutsidePickupItem(editData)
-    ? 0
-    : (commissionApplies(commissionRecord)
-        ? calculateCommission(Number(value) || 0, commissionConfig)
-        : 0);
-
-  if (editData.sold) {
-    const grossProfit = salePrice - commission - value;
-    const finalProfit = grossProfit - overheadPerPhone;
-
-    updated.sold = true;
-    updated.salePrice = salePrice || 0;
-    updated.commission = commission;
-    updated.buyerName = buyer || '';
-    updated.buyerContact = buyerContact || '';
-    updated.saleDate = saleDate || '';
-    updated.profit = grossProfit;
-    updated.grossProfit = grossProfit;
-    updated.finalNetProfit = finalProfit;
-
-    // Historical sale events remain immutable; current financials are stored on the pickup.
-    updated.commission = commission;
-  }
-
-  if (!editData.sold && (commissionApplies(commissionRecord) || isOutsidePickupItem(editData))) {
-    updated.commission = commission;
-  }
-
-  if (status === 'on_hold' && editData.status !== 'on_hold') {
-    updated.previous_status = editData.status;
-    updated.hold_reason = reason || 'Manually held';
-  } else if (status !== 'on_hold' && editData.status === 'on_hold') {
-    updated.previous_status = null;
-    updated.hold_reason = null;
-  }
-
-  // A per-order incentive override only means something while the order is in
-  // the status it was granted for. Moving between rejected <-> pickup would
-  // otherwise resurrect the old override if the order ever went back.
-  const wasRejected = editData.status === 'rejected';
-  const isRejected = status === 'rejected';
-  if (wasRejected !== isRejected) {
-    updated.pickup_incentive_override = null;
-    updated.reject_incentive_override = null;
-  }
-
-  const changes = [];
-  const addChange = (field, label, before, after, currency = false) => {
-    const oldValue = before === undefined || before === null ? '' : String(before).trim();
-    const newValue = after === undefined || after === null ? '' : String(after).trim();
-    if (oldValue === newValue) return;
-    changes.push({ field, label,
-      oldValue: currency ? formatINR(Number(before) || 0) : (oldValue || '—'),
-      newValue: currency ? formatINR(Number(after) || 0) : (newValue || '—') });
-  };
-  addChange('orderId', 'Order ID', editData.orderId, orderId);
-  addChange('status', 'Status', editData.status, status);
-  addChange('phoneModel', 'Phone Model', editData.phoneModel, model);
-  addChange('imei', 'IMEI', editData.imei, imei);
-  addChange('imei2', 'IMEI 2', editData.imei2, imei2);
-  addChange('value', 'Purchase Price', editData.value, value, true);
-  addChange('customerName', 'Customer Name', editData.customerName, customer);
-  addChange('reason', 'Reason', editData.reason, reason);
-  addChange('ram', 'RAM', getRam(editData), ramVal);
-  addChange('storage', 'Storage', getStorage(editData), storageVal);
-  addChange('networkType', 'Network', editData.networkType, networkVal);
-  addChange('billNumber', 'Bill Number', editData.billNumber, billNumberVal);
-  addChange('aadhaarNumber', 'Aadhaar Number', editData.aadhaarNumber, aadhaarNumberVal);
-  if (datetimeVal) addChange('timestamp', 'Pickup Date & Time', editData.timestampIST || editData.timestamp, updated.timestampIST || updated.timestamp);
-  if (editData.sold) {
-    addChange('salePrice', 'Sale Price', editData.salePrice, salePrice, true);
-    addChange('buyerName', 'Buyer Name', editData.buyerName, buyer);
-    addChange('buyerContact', 'Buyer Contact', editData.buyerContact, buyerContact);
-    addChange('saleDate', 'Sale Date', editData.saleDate, saleDate);
-    addChange('grossProfit', 'Gross Profit', editData.grossProfit, updated.grossProfit, true);
-    addChange('finalNetProfit', 'Final Net Profit', editData.finalNetProfit, updated.finalNetProfit, true);
-  }
-  addChange('commission', 'Commission', editData.commission, commission, true);
-
-  const confirm = await Swal.fire({
-    title: 'Save Changes?',
-    icon: 'question',
-    showCancelButton: true,
-    confirmButtonColor: '#4f46e5',
-    cancelButtonColor: '#64748b',
-    confirmButtonText: 'Yes',
-    cancelButtonText: 'Cancel'
-  });
-
-  if (!confirm.isConfirmed) return;
+  const previousStatus = status === 'on_hold'
+    ? (editData.status === 'on_hold' ? (editData.previous_status || 'pickup') : editData.status)
+    : null;
+  const commissionRecord = { ...editData, status, previous_status: previousStatus };
+  const effectivePickupYMD = chosenDate
+    ? getPickupDateYMD({ timestamp: chosenDate.toISOString() })
+    : getPickupDateYMD(editData);
+  if (!effectivePickupYMD) { showToast('Pickup date could not be resolved. Nothing saved.', 'error'); return; }
 
   try {
-    const dup = await findDuplicateImei(imei, detailOrderId);
-    if (dup) {
-      showToast('IMEI already exists in ' + (dup.source === 'pickups' ? 'inventory' : 'outside pickups'), 'error');
-      return;
-    }
+    // Always resolve the latest saved policy before a financial edit.
+    await ensureCommissionVersions(true);
+    const pickupApplies = commissionApplies(commissionRecord);
+    const outside = isOutsidePickupItem(editData);
+    const pickupCommission = outside ? 0 : (pickupApplies
+      ? calculateCommission(value, getConfigForDate(commissionVersionsCache, effectivePickupYMD))
+      : 0);
+    const exchangeSale = isExchangeSaleArtifact(editData) || (editData.sold === true && editData.soldVia === 'exchange');
+    const saleEventCommission = outside || exchangeSale ? 0 : pickupCommission;
 
-    if (editData.outsidePickup === true) {
-      const outsideId = editData.orderId || detailOrderId;
-      const outsideUpdates = {};
-      ['orderId', 'status', 'phoneModel', 'imei', 'imei2', 'value', 'customerName', 'reason', 'ram', 'storage', 'ramStorage', 'networkType', 'billNumber', 'aadhaarNumber'].forEach(key => {
-        if (updated[key] !== undefined) outsideUpdates['outside_pickups/' + outsideId + '/' + key] = updated[key];
+    const updated = {
+      orderId, status,
+      phoneModel: model, imei, imei2,
+      value,
+      customerName: customer,
+      reason,
+      ram: ramVal, storage: storageVal,
+      ramStorage: (ramVal && storageVal) ? `${ramVal}/${storageVal}` : (ramVal || storageVal || ''),
+      networkType: networkVal,
+      billNumber: billNumberVal,
+      aadhaarNumber: aadhaarNumberVal,
+      timestamp: chosenDate ? chosenDate.toISOString() : editData.timestamp,
+      pickupDate: effectivePickupYMD,
+      timestampIST: editData.timestampIST || '',
+      previous_status: previousStatus,
+      commission: outside ? 0 : (pickupApplies ? pickupCommission : null)
+    };
+
+    if (chosenDate) {
+      const istTime = new Date(chosenDate.getTime() + 5.5 * 60 * 60 * 1000);
+      const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+      let hours = istTime.getUTCHours();
+      const ampm = hours >= 12 ? 'PM' : 'AM';
+      hours = hours % 12 || 12;
+      updated.timestampIST = `${String(istTime.getUTCDate()).padStart(2,'0')}-${months[istTime.getUTCMonth()]}-${istTime.getUTCFullYear()}, ${String(hours).padStart(2,'0')}:${String(istTime.getUTCMinutes()).padStart(2,'0')}:${String(istTime.getUTCSeconds()).padStart(2,'0')} ${ampm} IST`;
+    }
+    if (status === 'on_hold') updated.hold_reason = reason || editData.hold_reason || 'Manually held';
+    else updated.hold_reason = null;
+
+    let phoneOverhead = Number(editData.overheadPerPhone) || 0;
+    if (editData.sold === true) {
+      const effectiveSalePrice = exchangeSale ? (Number(editData.salePrice) || 0) : salePrice;
+      const effectiveBuyer = exchangeSale ? (editData.buyerName || '') : buyer;
+      const effectiveBuyerContact = exchangeSale ? (editData.buyerContact || '') : buyerContact;
+      const effectiveSaleDate = exchangeSale ? (editData.saleDate || '') : saleDate;
+      const oldGross = Number(editData.grossProfit);
+      const oldFinal = Number(editData.finalNetProfit);
+      const hasSnapshot = editData.grossProfit !== undefined && editData.grossProfit !== null
+        && editData.finalNetProfit !== undefined && editData.finalNetProfit !== null
+        && Number.isFinite(oldGross) && Number.isFinite(oldFinal);
+      const hasExplicitOverhead = editData.overheadPerPhone !== undefined && editData.overheadPerPhone !== null
+        && Number.isFinite(Number(editData.overheadPerPhone));
+      if (!hasExplicitOverhead && hasSnapshot) phoneOverhead = oldGross - oldFinal;
+      const gross = exchangeSale ? 0 : effectiveSalePrice - value - saleEventCommission;
+      const finalProfit = exchangeSale ? 0 : gross - phoneOverhead;
+      Object.assign(updated, {
+        sold: true,
+        salePrice: effectiveSalePrice,
+        buyerName: effectiveBuyer,
+        buyerContact: effectiveBuyerContact,
+        saleDate: effectiveSaleDate,
+        commission: outside ? 0 : pickupCommission,
+        overheadPerPhone: phoneOverhead,
+        grossProfit: gross,
+        profit: gross,
+        finalNetProfit: finalProfit
       });
-      await db.ref().update(outsideUpdates);
+
+      const history = Array.isArray(editData.saleHistory) ? editData.saleHistory.slice() : [];
+      let activeIndex = -1;
+      for (let i = history.length - 1; i >= 0; i--) {
+        if (history[i] && history[i].status === 'active') { activeIndex = i; break; }
+      }
+      if (!exchangeSale) {
+        const saleEntry = {
+          saleId: activeIndex >= 0 ? (history[activeIndex].saleId || `sale_edit_${Date.now()}`) : `sale_edit_${Date.now()}`,
+          salePrice: effectiveSalePrice, commission: saleEventCommission, grossProfit: gross, finalNetProfit: finalProfit,
+          overheadPerPhone: phoneOverhead, buyerName: effectiveBuyer, buyerContact: effectiveBuyerContact, saleDate: effectiveSaleDate,
+          saleTimestamp: editData.saleTimestamp || new Date().toISOString(), soldVia: editData.soldVia || 'admin',
+          status: 'active', returnedVia: null, revertedAt: null,
+          createdAt: activeIndex >= 0 ? (history[activeIndex].createdAt || Date.now()) : Date.now()
+        };
+        if (activeIndex >= 0) history[activeIndex] = { ...history[activeIndex], ...saleEntry };
+        else history.push(saleEntry);
+        updated.saleHistory = history;
+      }
     }
 
-    const pickupRef = db.ref('pickups/' + detailOrderId);
+    if (editData.returned === true && editData.returnId) {
+      // A returned phone is back in stock, but its original sale remains in audit history.
+      const returnsSnap = await db.ref('returns/' + editData.returnId).once('value');
+      const ret = returnsSnap.val();
+      if (ret) {
+        const originalSoldVia = ret.originalSoldVia || editData.soldVia || 'admin';
+        const returnIsExchange = originalSoldVia === 'exchange';
+        const returnSaleCommission = outside || returnIsExchange ? 0 : pickupCommission;
+        const oldReturnGross = Number(ret.originalGrossProfit);
+        const oldReturnFinal = Number(ret.originalFinalNetProfit);
+        const hasReturnSnapshot = ret.originalGrossProfit !== undefined && ret.originalGrossProfit !== null
+          && ret.originalFinalNetProfit !== undefined && ret.originalFinalNetProfit !== null
+          && Number.isFinite(oldReturnGross) && Number.isFinite(oldReturnFinal);
+        const returnOverhead = hasReturnSnapshot ? oldReturnGross - oldReturnFinal : phoneOverhead;
+        const returnSalePrice = Number(ret.originalSalePrice) || Number(editData.lastSalePrice) || 0;
+        const returnGross = returnIsExchange ? 0 : returnSalePrice - value - returnSaleCommission;
+        const returnFinal = returnIsExchange ? 0 : returnGross - returnOverhead;
+        const returnPatch = {
+          originalOrderId: orderId,
+          originalModel: model,
+          originalImei: imei,
+          originalPurchaseValue: value,
+          originalPickupCommission: pickupCommission,
+          originalCommission: returnSaleCommission,
+          originalGrossProfit: returnGross,
+          originalFinalNetProfit: returnFinal
+        };
+        updated.returnHistory = (Array.isArray(editData.returnHistory) ? editData.returnHistory : []).map(entry =>
+          entry && entry.returnId === editData.returnId && entry.status === 'active'
+            ? { ...entry, commissionAtReturn: returnSaleCommission, pickupCommissionAtReturn: pickupCommission,
+                grossProfitAtReturn: returnGross, finalNetProfitAtReturn: returnFinal, originalSoldVia }
+            : entry);
+        if (Array.isArray(editData.saleHistory)) {
+          updated.saleHistory = editData.saleHistory.map(entry => entry && entry.returnedVia === editData.returnId && entry.status === 'returned'
+            ? { ...entry, commission: returnSaleCommission, grossProfit: returnGross, finalNetProfit: returnFinal }
+            : entry);
+        }
+        updated._linkedReturnPatch = returnPatch;
+      }
+    }
+
+    const changes = [];
+    const addChange = (field, label, before, after, currency = false) => {
+      const oldValue = before === undefined || before === null ? '' : String(before).trim();
+      const newValue = after === undefined || after === null ? '' : String(after).trim();
+      if (oldValue === newValue) return;
+      changes.push({ field, label,
+        oldValue: currency ? formatINR(Number(before) || 0) : (oldValue || '—'),
+        newValue: currency ? formatINR(Number(after) || 0) : (newValue || '—') });
+    };
+    addChange('orderId','Order ID',editData.orderId || firebaseKey,orderId);
+    addChange('status','Status',editData.status,status);
+    addChange('phoneModel','Phone Model',editData.phoneModel,model);
+    addChange('imei','IMEI',editData.imei,imei);
+    addChange('imei2','IMEI 2',editData.imei2,imei2);
+    addChange('value','Purchase Price',editData.value,value,true);
+    addChange('customerName','Customer Name',editData.customerName,customer);
+    addChange('reason','Reason',editData.reason,reason);
+    addChange('ram','RAM',getRam(editData),ramVal);
+    addChange('storage','Storage',getStorage(editData),storageVal);
+    addChange('networkType','Network',editData.networkType,networkVal);
+    addChange('billNumber','Bill Number',editData.billNumber,billNumberVal);
+    addChange('aadhaarNumber','Aadhaar Number',editData.aadhaarNumber,aadhaarNumberVal);
+    if (chosenDate) addChange('timestamp','Pickup Date & Time',editData.timestampIST || editData.timestamp,updated.timestampIST || updated.timestamp);
+    addChange('commission','Pickup Commission',editData.commission,pickupCommission,true);
+    if (editData.sold && !exchangeSale) {
+      addChange('salePrice','Sale Price',editData.salePrice,salePrice,true);
+      addChange('buyerName','Buyer Name',editData.buyerName,buyer);
+      addChange('buyerContact','Buyer Contact',editData.buyerContact,buyerContact);
+      addChange('saleDate','Sale Date',editData.saleDate,saleDate);
+      addChange('grossProfit','Gross Profit',editData.grossProfit,updated.grossProfit,true);
+      addChange('finalNetProfit','Final Net Profit',editData.finalNetProfit,updated.finalNetProfit,true);
+    }
+
+    const confirm = await Swal.fire({
+      title: 'Save Changes?',
+      html: `<div class="text-left text-sm"><p>Firebase record key <b>${esc(firebaseKey)}</b> will remain unchanged.</p><p>Only the display Order ID and the edited fields will change.</p></div>`,
+      icon: 'question', showCancelButton: true,
+      confirmButtonColor: '#4f46e5', cancelButtonColor: '#64748b',
+      confirmButtonText: 'Yes, Save', cancelButtonText: 'Cancel'
+    });
+    if (!confirm.isConfirmed) return;
+
+    if (normalizeImei(imei) && normalizeImei(imei) === normalizeImei(imei2)) {
+      showToast('IMEI 1 and IMEI 2 cannot be identical', 'error'); return;
+    }
+    const outsideKey = editData.outsidePickupKey || (outside ? firebaseKey : null);
+    const duplicateImei = await findDuplicateImei([imei, imei2], firebaseKey, outsideKey);
+    if (duplicateImei) {
+      showToast('IMEI already exists in ' + (duplicateImei.source === 'pickups' ? 'inventory' : 'outside pickups'), 'error'); return;
+    }
+    const duplicateOrderId = await findDuplicateOrderId(orderId, firebaseKey, outsideKey);
+    if (duplicateOrderId) {
+      showToast('This Order ID already exists in ' + duplicateOrderId.source, 'error'); return;
+    }
+
+    const linkedReturnData = await db.ref('returns').once('value');
+    const allReturnRecords = linkedReturnData.val() || {};
+    const linkedUpdates = {};
+    for (const [rid, r] of Object.entries(allReturnRecords)) {
+      if (!r) continue;
+      if (String(r.originalPickupId || '') === firebaseKey) {
+        linkedUpdates[`returns/${rid}/originalOrderId`] = orderId;
+        linkedUpdates[`returns/${rid}/originalModel`] = model || '—';
+        linkedUpdates[`returns/${rid}/originalImei`] = imei || '—';
+        if (updated._linkedReturnPatch && rid === editData.returnId) {
+          Object.entries(updated._linkedReturnPatch).forEach(([k,v]) => { linkedUpdates[`returns/${rid}/${k}`] = v; });
+        }
+        if (r.exchangePickupId) {
+          linkedUpdates[`pickups/${r.exchangePickupId}/exchangeForOrderId`] = orderId;
+          linkedUpdates[`pickups/${r.exchangePickupId}/buyerName`] = 'Exchange for ' + orderId;
+          const exItem = (await db.ref('pickups/' + r.exchangePickupId).once('value')).val();
+          if (exItem && Array.isArray(exItem.saleHistory)) {
+            linkedUpdates[`pickups/${r.exchangePickupId}/saleHistory`] = exItem.saleHistory.map(entry =>
+              entry && entry.status === 'active' && entry.soldVia === 'exchange' && entry.returnedVia == null
+                ? { ...entry, buyerName: 'Exchange for ' + orderId } : entry);
+          }
+        }
+      }
+      if (String(r.exchangePickupId || '') === firebaseKey) {
+        linkedUpdates[`returns/${rid}/exchangeOrderId`] = orderId;
+        linkedUpdates[`returns/${rid}/exchangeModel`] = model || '—';
+        linkedUpdates[`returns/${rid}/exchangeImei`] = imei || '—';
+        const originalPhone = await db.ref('pickups/' + r.originalPickupId).once('value');
+        const originalItem = originalPhone.val();
+        if (originalItem && Array.isArray(originalItem.returnHistory)) {
+          linkedUpdates[`pickups/${r.originalPickupId}/returnHistory`] = originalItem.returnHistory.map(entry =>
+            entry && entry.returnId === rid
+              ? { ...entry, exchangeOrderId: orderId, exchangeModel: model || '—', exchangeImei: imei || '—' }
+              : entry);
+        }
+      }
+    }
+    delete updated._linkedReturnPatch;
+
+    const pickupRef = db.ref('pickups/' + firebaseKey);
     const transactionResult = await pickupRef.transaction(current => {
+      if (current === null) return current;
       if (!current) return;
+      if (current.returnProcessingId || current.sold !== editData.sold || current.returned !== editData.returned
+          || Number(current.value || 0) !== Number(editData.value || 0)
+          || String(current.timestamp || '') !== String(editData.timestamp || '')
+          || String(current.imei || '') !== String(editData.imei || '')) return;
       const next = { ...current, ...updated };
       if (changes.length > 0) {
         const prior = Array.isArray(current.editHistory) ? current.editHistory : [];
         const now = new Date();
         const shifted = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
-        const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+        const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
         let hours = shifted.getUTCHours();
         const ampm = hours >= 12 ? 'PM' : 'AM';
         hours = hours % 12 || 12;
-        const stamp = `${String(shifted.getUTCDate()).padStart(2, '0')}-${months[shifted.getUTCMonth()]}-${shifted.getUTCFullYear()}, ${String(hours).padStart(2, '0')}:${String(shifted.getUTCMinutes()).padStart(2, '0')}:${String(shifted.getUTCSeconds()).padStart(2, '0')} ${ampm} IST`;
-        next.editHistory = prior.concat([{ editId: 'edit_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6), editedAt: now.toISOString(), editedAtIST: stamp, editedBy: 'Admin', changes }]);
+        const stamp = `${String(shifted.getUTCDate()).padStart(2,'0')}-${months[shifted.getUTCMonth()]}-${shifted.getUTCFullYear()}, ${String(hours).padStart(2,'0')}:${String(shifted.getUTCMinutes()).padStart(2,'0')}:${String(shifted.getUTCSeconds()).padStart(2,'0')} ${ampm} IST`;
+        next.editHistory = prior.concat([{ editId: 'edit_' + Date.now() + '_' + Math.random().toString(36).slice(2,6), editedAt: now.toISOString(), editedAtIST: stamp, editedBy: 'Admin', changes }]);
       }
       return next;
     });
     if (!transactionResult.committed) throw new Error('Order changed or was deleted before save completed');
 
-    invalidate('pickups', 'pending', 'deposits', 'returns', 'sales');
-    showToast('✅ Updated', 'success');
+    const mirrorUpdates = {};
+    if (outside && outsideKey) {
+      ['orderId','status','phoneModel','imei','imei2','value','customerName','reason','ram','storage','ramStorage','networkType','billNumber','aadhaarNumber','timestamp','pickupDate','timestampIST','commission'].forEach(key => {
+        if (updated[key] !== undefined) mirrorUpdates[`outside_pickups/${outsideKey}/${key}`] = updated[key];
+      });
+    }
+    Object.assign(mirrorUpdates, linkedUpdates);
+    if (Object.keys(mirrorUpdates).length) await db.ref().update(mirrorUpdates);
 
+    invalidate('pickups','pending','deposits','returns','sales','outside_pickups');
+    showToast('✅ Updated — linked records and financials synchronized', 'success');
     isEditMode = false;
-
-    const snap = await db.ref('pickups/' + detailOrderId).once('value');
+    const snap = await db.ref('pickups/' + firebaseKey).once('value');
     const item = snap.val();
-
     if (item) {
       renderDetailView(item);
-
       const detailActions = $('detailActions');
       const detailSaveActions = $('detailSaveActions');
       const detailEditBtn = $('detailEditBtn');
-
       if (detailActions) detailActions.style.display = 'flex';
       if (detailSaveActions) detailSaveActions.style.display = 'none';
-
-      setText('detailModalTitle', 'Order Details');
-
-      if (detailEditBtn) {
-        detailEditBtn.textContent = '✏️ Edit';
-        detailEditBtn.onclick = toggleEditMode;
-      }
-
-      editData = { ...item, id: detailOrderId };
+      setText('detailModalTitle','Order Details');
+      if (detailEditBtn) { detailEditBtn.textContent = '✏️ Edit'; detailEditBtn.onclick = toggleEditMode; }
+      editData = { ...item, id: firebaseKey };
     }
-
-    refreshOrderRelated();
+    await refreshOrderRelated();
   } catch (e) {
-    console.error(e);
-    showToast('Error updating', 'error');
+    console.error('Save edit error:', e);
+    showToast(e.message && e.message.includes('changed or was deleted') ? e.message : 'Error updating. If the main record saved, refresh and verify linked records.', 'error', 5000);
   }
 }
 
@@ -3886,79 +4145,100 @@ async function saveEdit() {
 async function deleteOrder(orderId) {
   const result = await Swal.fire({
     title: 'Delete Order?',
-    text: 'Cannot be undone.',
-    icon: 'warning',
-    showCancelButton: true,
-    confirmButtonColor: '#dc2626',
-    cancelButtonColor: '#64748b',
-    confirmButtonText: 'Yes, delete',
-    cancelButtonText: 'Cancel'
+    text: 'The pickup and its linked return record will be deleted. If it has an exchange, the outgoing phone is restored only when it has not been sold again.',
+    icon: 'warning', showCancelButton: true,
+    confirmButtonColor: '#dc2626', cancelButtonColor: '#64748b',
+    confirmButtonText: 'Yes, delete', cancelButtonText: 'Cancel'
   });
-
   if (!result.isConfirmed) return;
 
   try {
-    const snap = await db.ref('pickups/' + orderId).once('value');
+    const [snap, returnsSnap] = await Promise.all([
+      db.ref('pickups/' + orderId).once('value'),
+      db.ref('returns').once('value')
+    ]);
     const item = snap.val();
+    const allReturnRecords = returnsSnap.val() || {};
+    const priorReturnIds = Object.entries(allReturnRecords)
+      .filter(([rid, ret]) => ret && String(ret.originalPickupId || '') === String(orderId)
+        && String(rid) !== String(item && item.returnId || ''))
+      .map(([rid]) => rid);
+    if (priorReturnIds.length) {
+      showToast('This pickup has earlier return-cycle records. Keep the phone record so its return history is not orphaned.', 'error', 6000);
+      return;
+    }
 
-    if (item) {
-      const billImages = getDocImages(item, 'bill');
-      const aadhaarImages = getDocImages(item, 'aadhaar');
-      const allImages = [...billImages, ...aadhaarImages];
+    // A phone currently handed out as somebody else's exchange is not safe to delete.
+    const dependentReturn = Object.entries(allReturnRecords).find(([rid, ret]) =>
+      ret && String(ret.exchangePickupId || '') === String(orderId)
+      && String(ret.originalPickupId || '') !== String(orderId)
+      && ret.returnType === 'exchange'
+      && item && item.sold === true
+      && item.soldVia === 'exchange'
+      && item.exchangeForReturnId === rid
+    );
+    if (dependentReturn) {
+      showToast('This phone is currently linked to Return ' + dependentReturn[0] + '. Revert/delete that return first.', 'error', 5500);
+      return;
+    }
 
-      for (const url of allImages) {
-        await _deleteImageFromStorageAdmin(url);
-      }
-
-      // Linked return: never leave an orphan returns/{id} behind, and free the
-      // exchange phone that was handed out for it (guarded, so a phone that was
-      // later re-sold is left untouched).
-      if (item.returnId) {
-        const retSnap = await db.ref('returns/' + item.returnId).once('value');
-        const ret = retSnap.val();
-
-        if (ret && ret.returnType === 'exchange' && ret.exchangePickupId) {
-          const exSnap = await db.ref('pickups/' + ret.exchangePickupId).once('value');
-          const exData = exSnap.val();
-
-          const stillLinkedToThisReturn =
-            exData &&
-            exData.sold === true &&
-            exData.soldVia === 'exchange' &&
-            exData.exchangeForReturnId === item.returnId &&
-            Number(exData.salePrice) === 0;
-
-          if (stillLinkedToThisReturn) {
-            await db.ref('pickups/' + ret.exchangePickupId).update({
-              sold: false, salePrice: null, buyerName: null, buyerContact: null,
-              saleDate: null, saleTimestamp: null, soldVia: null,
-              exchangeForReturnId: null, exchangeForOrderId: null,
-              salesBy: null, salesByName: null,
-              commission: null, grossProfit: null, finalNetProfit: null, profit: null
-            });
-          }
+    let linkedReturn = null;
+    let exchangeRestore = null;
+    if (item && item.returnId) {
+      linkedReturn = allReturnRecords[item.returnId] || null;
+      if (linkedReturn && linkedReturn.returnType === 'exchange' && linkedReturn.exchangePickupId) {
+        const exSnap = await db.ref('pickups/' + linkedReturn.exchangePickupId).once('value');
+        const exData = exSnap.val();
+        if (!exData) {
+          showToast('Linked exchange phone is missing. Order cannot be safely deleted.', 'error', 5500);
+          return;
         }
-
-        await db.ref('returns/' + item.returnId).remove();
-      }
-
-      // Approved outside pickups keep their own node; without this it stays
-      // stuck in the "approved" list forever because its inventory row is gone.
-      if (item.outsidePickup === true) {
-        await db.ref('outside_pickups/' + (item.orderId || orderId)).remove();
+        const stillLinkedToThisReturn = exData.soldVia === 'exchange'
+          && exData.exchangeForReturnId === item.returnId
+          && Number(exData.salePrice) === 0;
+        if (exData.sold === true && !stillLinkedToThisReturn) {
+          showToast('The exchange phone has been sold again or changed. Revert its later sale before deleting this order.', 'error', 6000);
+          return;
+        }
+        if (stillLinkedToThisReturn) {
+          exchangeRestore = {
+            ...exData,
+            ...buildExchangeRestorePatch(linkedReturn, exData, getPickupCommission(exData))
+          };
+        }
       }
     }
 
-    await db.ref('pickups/' + orderId).remove();
-    await db.ref('pending/' + orderId).remove();
+    const updates = {
+      [`pickups/${orderId}`]: null,
+      [`pending/${orderId}`]: null
+    };
+    if (item && item.returnId) updates[`returns/${item.returnId}`] = null;
+    if (exchangeRestore && linkedReturn.exchangePickupId) {
+      updates[`pickups/${linkedReturn.exchangePickupId}`] = exchangeRestore;
+    }
+    const outsideKey = item && (item.outsidePickupKey || item.orderId || orderId);
+    if (item && isOutsidePickupItem(item) && outsideKey) updates[`outside_pickups/${outsideKey}`] = null;
 
-    invalidate('pickups', 'pending', 'returns');
+    // One atomic multi-path write; do not delete documents before the database commit.
+    await db.ref().update(updates);
+
+    // Best-effort storage cleanup after the data commit; image cleanup failure
+    // must not make the phone record partially deleted.
+    if (item) {
+      const allImages = [...getDocImages(item, 'bill'), ...getDocImages(item, 'aadhaar')];
+      for (const url of allImages) {
+        try { await _deleteImageFromStorageAdmin(url); }
+        catch (imageErr) { console.warn('Deleted order image cleanup failed:', imageErr); }
+      }
+    }
+
+    invalidate('pickups', 'pending', 'returns', 'outside_pickups');
     showToast('🗑️ Deleted', 'success');
-
     closeDetail();
-    refreshOrderRelated();
+    await refreshOrderRelated();
   } catch (e) {
-    showToast('Error deleting', 'error');
+    showToast('Error deleting. Refresh and verify the order before retrying.', 'error', 5000);
     console.error(e);
   }
 }
@@ -4190,7 +4470,7 @@ async function updateDepositStats() {
   let total = 0;
 
   allDeposits.forEach(d => {
-    total += d.amount || 0;
+    total += Number(d && d.amount) || 0;
   });
 
   setText('depositTotal', formatINR(total));
@@ -4201,16 +4481,20 @@ async function updateDepositStats() {
   let stockValue = 0;
   let totalCommission = 0;
 
-  const pickups = cache.pickups || await getData('pickups', false);
+  const [pickups, outsidePickups] = await Promise.all([
+    getData('pickups', false),
+    getData('outside_pickups', false)
+  ]);
+  await ensureCommissionVersions(false);
+  knownOutsidePickupIds = new Set(Object.keys(outsidePickups || {}));
 
-  Object.values(pickups).forEach(item => {
-    if (
-      item &&
-      item.status === 'pickup' &&
-      item.outsidePickup !== true
-    ) {
+  Object.entries(pickups || {}).forEach(([pickupId, item]) => {
+    if (item && commissionApplies(item) && !isOutsidePickupItem({ ...item, id: pickupId })) {
+      // Sold phones remain part of Deposit Stock Value until the phone leaves
+      // the pickup inventory ledger; selling alone must not remove this cost.
       stockValue += Number(item.value) || 0;
-      totalCommission += getItemCommission(item);
+      // Sale-neutral: sold / exchange-sold phones keep their pickup commission
+      totalCommission += getPickupCommission(item);
     }
   });
 
@@ -4219,6 +4503,21 @@ async function updateDepositStats() {
   setText('depositStockValue', formatINR(stockValue));
   setText('depositBalance', formatINR(balance));
   setText('depositCommission', formatINR(totalCommission));
+}
+
+
+function setDepositFilter(filter) {
+  if (filter !== 'all') return;
+  document.querySelectorAll('#page-deposits [data-filter]').forEach(button => {
+    button.classList.toggle('active', button.dataset.filter === 'all');
+  });
+  ['depositDateFrom', 'depositDateTo', 'depositAddedFrom', 'depositAddedTo'].forEach(id => setVal(id, ''));
+  applyDepositFilters();
+}
+
+function closeRejectModal() {
+  const modal = $('rejectModal');
+  if (modal) modal.style.display = 'none';
 }
 
 // ---------- Table rendering ----------
@@ -8045,6 +8344,7 @@ async function editOutsidePickup(pickupId) {
     updates[`outside_pickups/${pickupId}/ramStorage`] =
       [result.value.ram, result.value.storage].filter(Boolean).join('/');
 
+    let editEntry = null;
     if (editChanges.length > 0) {
       const now = new Date();
       const priorOutsideHistory = Array.isArray(pickup.editHistory) ? pickup.editHistory : [];
@@ -8053,7 +8353,7 @@ async function editOutsidePickup(pickupId) {
       let hrs = shifted.getUTCHours();
       const ampm = hrs >= 12 ? 'PM' : 'AM';
       hrs = hrs % 12 || 12;
-      const editEntry = {
+      editEntry = {
         editId: 'edit_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
         editedAt: now.toISOString(),
         editedAtIST: `${String(shifted.getUTCDate()).padStart(2, '0')}-${months[shifted.getUTCMonth()]}-${shifted.getUTCFullYear()}, ${String(hrs).padStart(2, '0')}:${String(shifted.getUTCMinutes()).padStart(2, '0')}:${String(shifted.getUTCSeconds()).padStart(2, '0')} ${ampm} IST`,
@@ -8077,7 +8377,7 @@ async function editOutsidePickup(pickupId) {
       });
       updates[`pickups/${pickupId}/ramStorage`] =
         [result.value.ram, result.value.storage].filter(Boolean).join('/');
-      if (editChanges.length > 0) {
+      if (editChanges.length > 0 && editEntry) {
         const inventoryHistory = Array.isArray(inventoryItem.editHistory) ? inventoryItem.editHistory : [];
         updates[`pickups/${pickupId}/editHistory`] = inventoryHistory.concat([editEntry]);
       }
@@ -8302,6 +8602,7 @@ async function approveOutsidePickup(pickupId) {
       status: 'pickup',
       sold: false,
       outsidePickup: true,
+      outsidePickupKey: pickupId,
       commission: 0,
       pickup_incentive_override: 0,
       reject_incentive_override: 0,
@@ -9568,26 +9869,42 @@ async function loadReturns(force = false) {
         if (p) {
           const purchase = Number(p.value) || 0;
           r.originalPurchaseValue = purchase;
-          if (isOutsidePickupItem(p)) {
-            const previousGross = Number(r.originalGrossProfit);
-            const previousFinal = Number(r.originalFinalNetProfit);
-            const hadOverheadSnapshot = Number.isFinite(previousGross) && Number.isFinite(previousFinal);
-            const previousOverhead = hadOverheadSnapshot ? previousGross - previousFinal : overheadPerPhone;
+          const returnedViaExchange = r.originalSoldVia === 'exchange' || (r.originalSoldVia === undefined && p.soldVia === 'exchange');
+          r.originalPickupCommission = isOutsidePickupItem(p) ? 0
+            : (getPickupDateYMD(p) ? getPickupCommission(p, purchase)
+              : ((r.originalPickupCommission !== undefined && r.originalPickupCommission !== null)
+                  ? (Number(r.originalPickupCommission) || 0) : getPickupCommission(p, purchase)));
+          if (returnedViaExchange) {
             r.originalCommission = 0;
-            r.originalGrossProfit = (Number(r.originalSalePrice) || 0) - purchase;
-            if (hadOverheadSnapshot || r.originalFinalNetProfit === undefined || r.originalFinalNetProfit === null) {
-              r.originalFinalNetProfit = r.originalGrossProfit - previousOverhead;
-            }
+            r.originalGrossProfit = 0;
+            r.originalFinalNetProfit = 0;
+          } else if (isOutsidePickupItem(p)) {
+            const saleGross = (Number(r.originalSalePrice) || 0) - purchase;
+            const oldGross = Number(r.originalGrossProfit);
+            const oldFinal = Number(r.originalFinalNetProfit);
+            const hasSnapshot = r.originalGrossProfit !== undefined && r.originalGrossProfit !== null
+              && r.originalFinalNetProfit !== undefined && r.originalFinalNetProfit !== null
+              && Number.isFinite(oldGross) && Number.isFinite(oldFinal);
+            const overhead = hasSnapshot ? oldGross - oldFinal : (Number(p.overheadPerPhone) || Number(overheadPerPhone) || 0);
+            r.originalCommission = 0;
+            r.originalGrossProfit = saleGross;
+            r.originalFinalNetProfit = saleGross - overhead;
           } else {
-            if (r.originalCommission === undefined || r.originalCommission === null) r.originalCommission = getItemCommission(p, purchase);
-            if (r.originalGrossProfit === undefined || r.originalGrossProfit === null) {
+            if (!commissionNeedsReview(p)) r.originalCommission = getPickupCommission(p, purchase);
+            else if (r.originalCommission === undefined || r.originalCommission === null) r.originalCommission = null;
+            if (r.originalCommission !== null && r.originalCommission !== undefined) {
               r.originalGrossProfit = (Number(r.originalSalePrice) || 0) - purchase - (Number(r.originalCommission) || 0);
             }
-          }
-          if (r.originalFinalNetProfit === undefined || r.originalFinalNetProfit === null) {
-            r.originalFinalNetProfit = (p.finalNetProfit !== undefined && p.finalNetProfit !== null)
-              ? Number(p.finalNetProfit)
-              : (Number(r.originalGrossProfit) - overheadPerPhone);
+            if (r.originalGrossProfit !== undefined && r.originalGrossProfit !== null) {
+              const savedGross = Number(r.originalGrossProfit);
+              const savedFinal = Number(r.originalFinalNetProfit);
+              const hasExplicit = p.overheadPerPhone !== undefined && p.overheadPerPhone !== null && Number.isFinite(Number(p.overheadPerPhone));
+              const hasSnapshot = r.originalFinalNetProfit !== undefined && r.originalFinalNetProfit !== null && Number.isFinite(savedGross) && Number.isFinite(savedFinal);
+              const savedOverhead = hasSnapshot ? savedGross - savedFinal : NaN;
+              const returnOverhead = hasExplicit ? Number(p.overheadPerPhone)
+                : (Number.isFinite(savedOverhead) ? savedOverhead : (Number(overheadPerPhone) || 0));
+              r.originalFinalNetProfit = Number(r.originalGrossProfit) - returnOverhead;
+            }
           }
         }
 
@@ -9736,7 +10053,7 @@ async function renderReturnsSummary() {
     }
     saleValueReturned += Number(r.originalSalePrice) || 0;
     purchaseValueReturned += Number(r.originalPurchaseValue) || 0;
-    commissionTotal += Number(r.originalCommission) || 0;
+    commissionTotal += Number(r.originalPickupCommission !== undefined && r.originalPickupCommission !== null ? r.originalPickupCommission : r.originalCommission) || 0;
     grossProfitTotal += Number(r.originalGrossProfit) || 0;
     finalProfitTotal += Number(r.originalFinalNetProfit) || 0;
   });
@@ -9842,8 +10159,10 @@ function renderReturnsTable() {
     const salePrice = Number(r.originalSalePrice) || 0;
     // Legacy returns get their commission derived in loadReturns(); if even that
     // is impossible, show "—" instead of inventing a number
-    const hasCommission = r.originalCommission !== undefined && r.originalCommission !== null;
-    const commission = hasCommission ? (Number(r.originalCommission) || 0) : null;
+    const pickupCommissionValue = r.originalPickupCommission !== undefined && r.originalPickupCommission !== null
+      ? r.originalPickupCommission : r.originalCommission;
+    const hasCommission = pickupCommissionValue !== undefined && pickupCommissionValue !== null;
+    const commission = hasCommission ? (Number(pickupCommissionValue) || 0) : null;
     const returnAmt = Number(r.returnAmount) || 0;
     const isExchange = r.returnType === 'exchange';
 
@@ -9926,6 +10245,8 @@ async function viewReturnDetail(returnId) {
   let commission = (r.originalCommission !== undefined && r.originalCommission !== null)
     ? (Number(r.originalCommission) || 0)
     : null;
+  let pickupCommission = (r.originalPickupCommission !== undefined && r.originalPickupCommission !== null)
+    ? (Number(r.originalPickupCommission) || 0) : null;
   let grossProfit = (r.originalGrossProfit !== undefined && r.originalGrossProfit !== null)
     ? Number(r.originalGrossProfit)
     : null;
@@ -9939,13 +10260,23 @@ async function viewReturnDetail(returnId) {
 
     if (p) {
       purchaseValue = Number(p.value) || 0;
-      if (isOutsidePickupItem(p)) commission = 0;
-      else if (commission === null && !commissionNeedsReview(p)) commission = getItemCommission(p, purchaseValue);
-      if (isOutsidePickupItem(p) || (grossProfit === null && commission !== null)) grossProfit = salePrice - purchaseValue - commission;
-      if (finalNetProfit === null) {
-        finalNetProfit = (p.finalNetProfit !== undefined && p.finalNetProfit !== null)
-          ? Number(p.finalNetProfit)
-          : (grossProfit === null ? null : grossProfit - overheadPerPhone);
+      pickupCommission = isOutsidePickupItem(p) ? 0 : getPickupCommission(p, purchaseValue);
+      if (isOutsidePickupItem(p) || r.originalSoldVia === 'exchange' || p.soldVia === 'exchange') commission = 0;
+      else if (r.originalCommission !== undefined && r.originalCommission !== null) commission = Number(r.originalCommission) || 0;
+      else if (!commissionNeedsReview(p)) commission = getPickupCommission(p, purchaseValue);
+      if (commission !== null) grossProfit = (r.originalSoldVia === 'exchange' || p.soldVia === 'exchange') ? 0 : (salePrice - purchaseValue - commission);
+      if (grossProfit !== null) {
+        const oldGross = Number(r.originalGrossProfit);
+        const oldFinal = Number(r.originalFinalNetProfit);
+        const hasExplicit = p.overheadPerPhone !== undefined && p.overheadPerPhone !== null
+          && Number.isFinite(Number(p.overheadPerPhone));
+        const hasReturnProfitSnapshot = r.originalGrossProfit !== undefined && r.originalGrossProfit !== null
+          && r.originalFinalNetProfit !== undefined && r.originalFinalNetProfit !== null
+          && Number.isFinite(oldGross) && Number.isFinite(oldFinal);
+        const snapshotOverhead = hasReturnProfitSnapshot ? oldGross - oldFinal : NaN;
+        const returnOverhead = hasExplicit ? Number(p.overheadPerPhone)
+          : (Number.isFinite(snapshotOverhead) ? snapshotOverhead : (Number(overheadPerPhone) || 0));
+        finalNetProfit = (r.originalSoldVia === 'exchange' || p.soldVia === 'exchange') ? 0 : (grossProfit - returnOverhead);
       }
     }
   } catch (_) {}
@@ -10058,9 +10389,10 @@ async function viewReturnDetail(returnId) {
         <div class="text-[10px] font-bold text-gray-500 uppercase mb-1.5">💰 Original Sale</div>
         <div class="grid grid-cols-2 gap-2 text-xs">
           <div><span class="text-gray-500">Sale Price:</span> <strong>${formatINR(salePrice)}</strong></div>
-          <div><span class="text-gray-500">Commission Paid:</span> <strong class="text-amber-700">${commissionDisplay}</strong></div>
+          <div><span class="text-gray-500">Sale-event Commission:</span> <strong class="text-amber-700">${commissionDisplay}</strong></div>
+          <div><span class="text-gray-500">Pickup Commission:</span> <strong class="text-amber-700">${pickupCommission === null ? '—' : formatINR(pickupCommission)}</strong></div>
           <div><span class="text-gray-500">Purchase Price:</span> <strong>${formatINR(purchaseValue)}</strong></div>
-          <div><span class="text-gray-500">Total Amount:</span> <strong>${commission === null ? '—' : formatINR(purchaseValue + commission)}</strong></div>
+          <div><span class="text-gray-500">Pickup Cost + Commission:</span> <strong>${pickupCommission === null ? '—' : formatINR(purchaseValue + pickupCommission)}</strong></div>
           <div><span class="text-gray-500">Gross Profit:</span> <strong class="${(grossProfit || 0) >= 0 ? 'text-green-600' : 'text-red-600'}">${grossDisplay}</strong></div>
           <div><span class="text-gray-500">Final Net:</span> <strong class="${(finalNetProfit || 0) >= 0 ? 'text-blue-600' : 'text-red-600'}">${finalDisplay}</strong></div>
           <div><span class="text-gray-500">Buyer:</span> <strong>${esc(r.originalBuyerName || '—')}</strong></div>
@@ -10100,7 +10432,7 @@ async function deleteReturn(returnId) {
     title: 'Delete Return?',
     html: `<div class="text-left text-sm"><p><strong>Order:</strong> ${esc(r.originalOrderId)}</p>
       <p><strong>Model:</strong> ${esc(r.originalModel)}</p>
-      <p class="text-red-600 mt-2">Deletes the return record AND restores the phone back to <b>Sold</b> state${r.returnType === 'exchange' ? ' · Exchange phone will also be reverted to available' : ''}.</p></div>`,
+      <p class="text-red-600 mt-2">Deletes this return and restores the original phone to its previous Sold state${r.returnType === 'exchange' ? ' · the exchange phone is restored only if it has not been sold again' : ''}.</p></div>`,
     icon: 'warning', showCancelButton: true,
     confirmButtonColor: '#dc2626', cancelButtonColor: '#64748b',
     confirmButtonText: 'Yes, Delete', cancelButtonText: 'Cancel'
@@ -10108,122 +10440,119 @@ async function deleteReturn(returnId) {
   if (!confirm.isConfirmed) return;
 
   try {
-    const warnings = [];
-
-    // 1. Restore original pickup (skip if it was re-sold after the return)
-    const pickSnap = await db.ref('pickups/' + r.originalPickupId).once('value');
-    const pickup = pickSnap.val();
-    if (pickup) {
-      if (pickup.sold === true) {
-        warnings.push('original phone was re-sold after this return');
-      } else {
-        const restoredSalePrice = Number(r.originalSalePrice || pickup.lastSalePrice || 0);
-        const purchase = Number(pickup.value || 0);
-        // Prefer the commission that was actually booked, not today's bracket rule
-        const commission = getItemCommission(pickup, purchase);
-        const grossProfit = restoredSalePrice - purchase - commission;
-        // Restore the profit that was booked, so the sale does not silently
-        // lose (or gain) overhead just because the return was deleted
-        const restoredFinal = (r.originalFinalNetProfit !== undefined && r.originalFinalNetProfit !== null)
-          ? Number(r.originalFinalNetProfit)
-          : (grossProfit - overheadPerPhone);
-        await db.ref('pickups/' + r.originalPickupId).update({
-          sold: true, returned: false,
-          returnDate: null, returnId: null,
-          salePrice: restoredSalePrice,
-          buyerName: r.originalBuyerName || pickup.lastBuyerName || '',
-          buyerContact: r.originalBuyerContact || pickup.lastBuyerContact || '',
-          saleDate: r.originalSaleDate || pickup.lastSaleDate || '',
-          // Restore the original sale timestamp so the phone keeps its place in
-          // the Sales list (sorted by saleTimestamp) instead of jumping to the top
-          saleTimestamp: r.originalSaleTimestamp || pickup.lastSaleTimestamp || new Date().toISOString(),
-          commission, grossProfit, profit: grossProfit,
-          finalNetProfit: restoredFinal
-        });
-      }
+    const pickupSnap = await db.ref('pickups/' + r.originalPickupId).once('value');
+    const pickup = pickupSnap.val();
+    if (!pickup) {
+      showToast('Original pickup record is missing. Return cannot be safely deleted.', 'error', 5000);
+      return;
+    }
+    if (pickup.sold === true) {
+      showToast('This phone has already been sold again. Revert that later sale before deleting this return.', 'error', 5000);
+      return;
+    }
+    if (pickup.returned !== true || String(pickup.returnId || '') !== String(returnId)) {
+      showToast('This is an older return cycle, not the phone’s current active return. Delete/revert the latest cycle first.', 'error', 6000);
+      return;
     }
 
-    // 2. Revert exchange phone — only if it is still the exchange sale, not a later re-sale
+    let exchangePhone = null;
+    let exchangeRestore = null;
     if (r.returnType === 'exchange' && r.exchangePickupId) {
       const exSnap = await db.ref('pickups/' + r.exchangePickupId).once('value');
-      const exData = exSnap.val();
-      if (exData) {
-        const stillLinkedToThisReturn =
-          exData.sold === true &&
-          exData.soldVia === 'exchange' &&
-          exData.exchangeForReturnId === returnId &&
-          Number(exData.salePrice) === 0;
-
-        if (stillLinkedToThisReturn) {
-          await db.ref('pickups/' + r.exchangePickupId).update({
-            sold: false, salePrice: null, buyerName: null, buyerContact: null,
-            saleDate: null, saleTimestamp: null, soldVia: null,
-            exchangeForReturnId: null, exchangeForOrderId: null,
-            salesBy: null, salesByName: null,
-            commission: null, grossProfit: null, finalNetProfit: null, profit: null
-          });
-        } else if (exData.sold === true) {
-          warnings.push('exchange phone was re-sold');
-        }
+      exchangePhone = exSnap.val();
+      if (!exchangePhone) {
+        showToast('Exchange phone record is missing. Return cannot be safely deleted.', 'error', 5000);
+        return;
+      }
+      const stillLinkedToThisReturn = exchangePhone.soldVia === 'exchange'
+        && exchangePhone.exchangeForReturnId === returnId
+        && Number(exchangePhone.salePrice) === 0;
+      if (exchangePhone.sold === true && !stillLinkedToThisReturn) {
+        showToast('The exchange phone has been sold again or changed. Revert its later sale first; nothing was deleted.', 'error', 6000);
+        return;
+      }
+      if (stillLinkedToThisReturn) {
+        const restored = buildExchangeRestorePatch(r, exchangePhone, getPickupCommission(exchangePhone));
+        exchangeRestore = { ...exchangePhone, ...restored };
       }
     }
 
-    // 3. History: mark the return reverted; re-activate the sale only if we
-    //    actually restored this pickup (not when it was re-sold meanwhile)
-    try {
-      if (pickup) {
-        const retHist = Array.isArray(pickup.returnHistory) ? pickup.returnHistory.slice() : [];
-        const saleHist = Array.isArray(pickup.saleHistory) ? pickup.saleHistory.slice() : [];
-        const saleWasRestored = pickup.sold !== true;
-        let changed = false;
+    // Rebuild the original sale state. The sale-event commission can be ₹0
+    // for an exchange; pickup commission is always kept separately.
+    const purchase = Number(pickup.value) || 0;
+    const salePrice = Number(r.originalSalePrice || pickup.lastSalePrice || 0);
+    // Older return records may not have originalSoldVia. The phone's retained
+    // soldVia field is the fallback source for legacy exchange history.
+    const originalSoldVia = r.originalSoldVia || ((pickup.soldVia === 'exchange' || pickup.exchangeForReturnId) ? 'exchange' : 'admin');
+    const isExchangeSale = originalSoldVia === 'exchange';
+    const saleCommission = isExchangeSale ? 0
+      : ((r.originalCommission !== undefined && r.originalCommission !== null)
+          ? Number(r.originalCommission) || 0
+          : getPickupCommission(pickup, purchase));
+    const pickupCommission = getPickupCommission(pickup, purchase);
+    const grossProfit = isExchangeSale ? 0 : salePrice - purchase - saleCommission;
+    const oldGross = Number(r.originalGrossProfit);
+    const oldFinal = Number(r.originalFinalNetProfit);
+    const hasSavedProfit = r.originalGrossProfit !== undefined && r.originalGrossProfit !== null
+      && r.originalFinalNetProfit !== undefined && r.originalFinalNetProfit !== null
+      && Number.isFinite(oldGross) && Number.isFinite(oldFinal);
+    const overhead = hasSavedProfit ? oldGross - oldFinal
+      : (Number(pickup.overheadPerPhone) || Number(overheadPerPhone) || 0);
+    const finalProfit = isExchangeSale ? 0
+      : ((r.originalFinalNetProfit !== undefined && r.originalFinalNetProfit !== null)
+          ? Number(r.originalFinalNetProfit) : grossProfit - overhead);
 
-        for (let i = retHist.length - 1; i >= 0; i--) {
-          if (retHist[i].returnId === returnId && retHist[i].status === 'active') {
-            retHist[i].status = 'reverted';
-            retHist[i].revertedAt = Date.now();
-            changed = true;
-            break;
-          }
-        }
-
-        if (saleWasRestored) {
-          for (let i = saleHist.length - 1; i >= 0; i--) {
-            if (saleHist[i].returnedVia === returnId) {
-              saleHist[i].status = 'active';
-              saleHist[i].returnedVia = null;
-              changed = true;
-              break;
-            }
-          }
-        }
-
-        if (changed) {
-          await db.ref('pickups/' + r.originalPickupId).update({
-            returnHistory: retHist.length ? retHist : null,
-            saleHistory: saleHist.length ? saleHist : null
-          });
-        }
+    const returnHistory = Array.isArray(pickup.returnHistory) ? pickup.returnHistory.map(entry => {
+      if (entry && entry.returnId === returnId && entry.status === 'active') {
+        return { ...entry, status: 'reverted', revertedAt: Date.now() };
       }
-    } catch (histErr) {
-      console.warn('History update on deleteReturn failed (non-blocking):', histErr);
-    }
+      return entry;
+    }) : [];
+    const saleHistory = Array.isArray(pickup.saleHistory) ? pickup.saleHistory.map(entry => {
+      if (entry && entry.returnedVia === returnId && entry.status === 'returned') {
+        return { ...entry, status: 'active', returnedVia: null };
+      }
+      return entry;
+    }) : [];
 
-    // 4. Delete return record
-    await db.ref('returns/' + returnId).remove();
+    const restoredOriginal = {
+      ...pickup,
+      sold: true,
+      returned: false,
+      returnDate: null,
+      returnId: null,
+      salePrice,
+      buyerName: r.originalBuyerName || pickup.lastBuyerName || '',
+      buyerContact: r.originalBuyerContact || pickup.lastBuyerContact || '',
+      saleDate: r.originalSaleDate || pickup.lastSaleDate || '',
+      saleTimestamp: r.originalSaleTimestamp || pickup.lastSaleTimestamp || new Date().toISOString(),
+      commission: pickupCommission,
+      grossProfit,
+      profit: grossProfit,
+      finalNetProfit: finalProfit,
+      soldVia: originalSoldVia,
+      saleHistory: saleHistory.length ? saleHistory : null,
+      returnHistory: returnHistory.length ? returnHistory : null
+    };
+
+    // Atomic rollback: the original phone, exchange phone, and return record
+    // either all change together or none do.
+    const updates = {
+      [`pickups/${r.originalPickupId}`]: restoredOriginal,
+      [`returns/${returnId}`]: null
+    };
+    if (exchangeRestore) updates[`pickups/${r.exchangePickupId}`] = exchangeRestore;
+    await db.ref().update(updates);
 
     invalidate('pickups', 'returns');
-    if (warnings.length) {
-      showToast('🗑️ Return deleted · left untouched: ' + warnings.join(' · '), 'info', 5000);
-    } else {
-      showToast('🗑️ Return deleted · phone restored to Sold', 'success');
-    }
+    showToast('🗑️ Return deleted · original sale restored', 'success', 4500);
     await loadReturns(true);
-    loadDashboard(true);
-    if (currentPageView === 'inventory') loadInventory(true);
-    if (currentPageView === 'sales') loadSales(true);
+    await loadDashboard(true);
+    if (currentPageView === 'inventory') await loadInventory(true);
+    if (currentPageView === 'sales') await loadSales(true);
   } catch (e) {
     console.error('Delete return error:', e);
-    showToast('Failed to delete return', 'error');
+    showToast('Failed to delete return. Refresh and verify both phone records.', 'error', 5000);
   }
 }
 
@@ -10326,17 +10655,90 @@ async function openAddReturnModal() {
   await processAdminReturn(result.value);
 }
 
+function captureExchangePreviousState(item) {
+  const fields = [
+    'sold','returned','salePrice','buyerName','buyerContact','saleDate','saleTimestamp','soldVia',
+    'exchangeForReturnId','exchangeForOrderId','salesBy','salesByName','returnId','returnDate',
+    'lastSalePrice','lastSaleDate','lastSaleTimestamp','lastBuyerName','lastBuyerContact',
+    'grossProfit','finalNetProfit','profit','overheadPerPhone','saleHistory'
+  ];
+  const snapshot = {};
+  fields.forEach(field => { snapshot[field] = item && item[field] !== undefined ? item[field] : null; });
+  return snapshot;
+}
+
+function buildExchangeRestorePatch(returnRecord, currentExchangePhone, currentCommission) {
+  const saved = returnRecord && returnRecord.exchangePreviousState;
+  const commission = currentCommission !== undefined ? currentCommission : getPickupCommission(currentExchangePhone);
+  if (saved && typeof saved === 'object') {
+    return {
+      sold: saved.sold === true,
+      returned: saved.returned === true,
+      salePrice: saved.salePrice ?? null,
+      buyerName: saved.buyerName ?? null,
+      buyerContact: saved.buyerContact ?? null,
+      saleDate: saved.saleDate ?? null,
+      saleTimestamp: saved.saleTimestamp ?? null,
+      soldVia: saved.soldVia ?? null,
+      exchangeForReturnId: saved.exchangeForReturnId ?? null,
+      exchangeForOrderId: saved.exchangeForOrderId ?? null,
+      salesBy: saved.salesBy ?? null,
+      salesByName: saved.salesByName ?? null,
+      returnId: saved.returnId ?? null,
+      returnDate: saved.returnDate ?? null,
+      lastSalePrice: saved.lastSalePrice ?? null,
+      lastSaleDate: saved.lastSaleDate ?? null,
+      lastSaleTimestamp: saved.lastSaleTimestamp ?? null,
+      lastBuyerName: saved.lastBuyerName ?? null,
+      lastBuyerContact: saved.lastBuyerContact ?? null,
+      grossProfit: saved.grossProfit ?? null,
+      finalNetProfit: saved.finalNetProfit ?? null,
+      profit: saved.profit ?? null,
+      overheadPerPhone: saved.overheadPerPhone ?? null,
+      saleHistory: Array.isArray(saved.saleHistory) && saved.saleHistory.length ? saved.saleHistory : null,
+      commission
+    };
+  }
+  const history = Array.isArray(currentExchangePhone && currentExchangePhone.saleHistory)
+    ? currentExchangePhone.saleHistory.map(entry => ({ ...entry })) : [];
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (history[i] && history[i].status === 'active' && history[i].soldVia === 'exchange'
+        && history[i].salePrice === 0) {
+      history[i].status = 'reverted';
+      history[i].revertedAt = Date.now();
+      break;
+    }
+  }
+  return {
+    sold: false, returned: currentExchangePhone && currentExchangePhone.returned === true,
+    salePrice: null, buyerName: null, buyerContact: null, saleDate: null, saleTimestamp: null,
+    soldVia: null, exchangeForReturnId: null, exchangeForOrderId: null, salesBy: null, salesByName: null,
+    returnId: currentExchangePhone && currentExchangePhone.returnId || null,
+    returnDate: currentExchangePhone && currentExchangePhone.returnDate || null,
+    lastSalePrice: currentExchangePhone && currentExchangePhone.lastSalePrice || null,
+    lastSaleDate: currentExchangePhone && currentExchangePhone.lastSaleDate || null,
+    lastSaleTimestamp: currentExchangePhone && currentExchangePhone.lastSaleTimestamp || null,
+    lastBuyerName: currentExchangePhone && currentExchangePhone.lastBuyerName || null,
+    lastBuyerContact: currentExchangePhone && currentExchangePhone.lastBuyerContact || null,
+    grossProfit: null, finalNetProfit: null, profit: null, overheadPerPhone: null,
+    saleHistory: history.length ? history : null, commission
+  };
+}
+
 async function processAdminReturn({ pickupId, date, type, amount, exchangeId }) {
+  // Make sure return calculations use the latest saved effective-date policy.
+  await ensureCommissionVersions(false);
   // Tracked outside try{} so the catch block can roll back a half-finished return
   let returnId = null;
   let exchangePhone = null;
   let exchangeClaimed = false;
   let returnRecordWritten = false;
   let mainUpdateDone = false;
+  let originalPickupClaimed = false;
 
   try {
     const pickSnap = await db.ref('pickups/' + pickupId).once('value');
-    const pickup = pickSnap.val();
+    let pickup = pickSnap.val();
     if (!pickup || pickup.sold !== true || pickup.returned === true) {
       showToast('Phone is no longer eligible for return', 'error'); return;
     }
@@ -10350,15 +10752,39 @@ async function processAdminReturn({ pickupId, date, type, amount, exchangeId }) 
     }
 
     returnId = 'ret_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5);
+
+    // Claim the sold pickup before doing any return/exchange writes. This prevents
+    // two Admin sessions from creating two returns for the same original phone.
+    const originalClaim = await db.ref('pickups/' + pickupId).transaction(current => {
+      if (current === null) return current;
+      if (!current || current.sold !== true || current.returned === true || current.returnProcessingId) return;
+      return { ...current, returnProcessingId: returnId };
+    });
+    if (!originalClaim.committed || !originalClaim.snapshot || !originalClaim.snapshot.val()) {
+      showToast('This phone is already being processed or is no longer eligible for return.', 'error', 5000);
+      return;
+    }
+    originalPickupClaimed = true;
+    pickup = originalClaim.snapshot.val();
+
     const originalSalePrice = Number(pickup.salePrice) || 0;
     const purchaseVal = Number(pickup.value) || 0;
-    const originalCommission = getItemCommission(pickup, purchaseVal);
-    const originalGrossProfit = isOutsidePickupItem(pickup)
-      ? (originalSalePrice - purchaseVal)
-      : (pickup.grossProfit !== undefined ? (Number(pickup.grossProfit) || 0) : (originalSalePrice - purchaseVal - originalCommission));
-    const originalFinalNetProfit = (pickup.finalNetProfit !== undefined && pickup.finalNetProfit !== null)
-      ? Number(pickup.finalNetProfit)
-      : (originalGrossProfit - overheadPerPhone);
+    const originalCommission = getItemCommission(pickup, purchaseVal); // sale-event commission
+    const originalPickupCommission = getPickupCommission(pickup, purchaseVal); // permanent pickup ledger
+    const originalGrossProfit = isExchangeSaleArtifact(pickup)
+      ? 0
+      : (originalSalePrice - purchaseVal - originalCommission);
+    const oldGrossSnapshot = Number(pickup.grossProfit);
+    const oldFinalSnapshot = Number(pickup.finalNetProfit);
+    const hasExplicitPhoneOverhead = pickup.overheadPerPhone !== undefined && pickup.overheadPerPhone !== null
+      && Number.isFinite(Number(pickup.overheadPerPhone));
+    const hasOldProfitSnapshot = pickup.grossProfit !== undefined && pickup.grossProfit !== null
+      && pickup.finalNetProfit !== undefined && pickup.finalNetProfit !== null
+      && Number.isFinite(oldGrossSnapshot) && Number.isFinite(oldFinalSnapshot);
+    const oldSnapshotOverhead = hasOldProfitSnapshot ? oldGrossSnapshot - oldFinalSnapshot : NaN;
+    const originalOverhead = hasExplicitPhoneOverhead ? Number(pickup.overheadPerPhone)
+      : (Number.isFinite(oldSnapshotOverhead) ? oldSnapshotOverhead : (Number(overheadPerPhone) || 0));
+    const originalFinalNetProfit = isExchangeSaleArtifact(pickup) ? 0 : (originalGrossProfit - originalOverhead);
 
     const record = {
       returnId, source: 'flipkart',
@@ -10368,6 +10794,8 @@ async function processAdminReturn({ pickupId, date, type, amount, exchangeId }) 
       originalImei: pickup.imei || '—',
       originalSalePrice,
       originalCommission,
+      originalPickupCommission,
+      originalSoldVia: pickup.soldVia || 'admin',
       originalGrossProfit,
       originalFinalNetProfit,
       originalSaleDate: pickup.saleDate || '',
@@ -10379,6 +10807,7 @@ async function processAdminReturn({ pickupId, date, type, amount, exchangeId }) 
       returnAmount: type === 'money' ? amount : 0,
       exchangePhoneSource: type === 'exchange' ? 'flipkart' : null,
       exchangePickupId: type === 'exchange' ? exchangeId : null,
+      exchangePreviousState: type === 'exchange' ? captureExchangePreviousState(exchangePhone) : null,
       exchangeOrderId: type === 'exchange' ? (exchangePhone.orderId || exchangeId) : null,
       exchangeModel: type === 'exchange' ? (exchangePhone.phoneModel || '—') : null,
       exchangeImei: type === 'exchange' ? (exchangePhone.imei || '—') : null,
@@ -10427,6 +10856,8 @@ async function processAdminReturn({ pickupId, date, type, amount, exchangeId }) 
       returnDate: date,
       salePriceAtReturn: originalSalePrice,
       commissionAtReturn: originalCommission,
+      pickupCommissionAtReturn: originalPickupCommission,
+      originalSoldVia: pickup.soldVia || 'admin',
       grossProfitAtReturn: originalGrossProfit,
       finalNetProfitAtReturn: originalFinalNetProfit,
       originalBuyerName: pickup.buyerName || '',
@@ -10442,29 +10873,22 @@ async function processAdminReturn({ pickupId, date, type, amount, exchangeId }) 
     // A transaction re-checks `sold` at write time, so two admins can never
     // both hand out the same exchange phone (no read-then-write race).
     if (type === 'exchange' && exchangeId) {
-      const exSaleHistory = Array.isArray(exchangePhone.saleHistory) ? exchangePhone.saleHistory.slice() : [];
-      exSaleHistory.push({
+      const exchangeSaleEvent = {
         saleId: 'sale_' + Date.now() + '_ex' + Math.random().toString(36).slice(2, 5),
-        salePrice: 0,
-        commission: 0,
-        grossProfit: 0,
-        finalNetProfit: 0,
-        buyerName: 'Exchange for ' + (pickup.orderId || pickupId),
-        buyerContact: '',
-        saleDate: date,
-        saleTimestamp: new Date().toISOString(),
-        soldVia: 'exchange',
-        status: 'active',
-        returnedVia: null,
-        revertedAt: null,
-        createdAt: Date.now()
-      });
+        salePrice: 0, commission: 0, grossProfit: 0, finalNetProfit: 0,
+        buyerName: 'Exchange for ' + (pickup.orderId || pickupId), buyerContact: '',
+        saleDate: date, saleTimestamp: new Date().toISOString(), soldVia: 'exchange',
+        status: 'active', returnedVia: null, revertedAt: null, createdAt: Date.now()
+      };
 
+      let freshExchangePreviousState = null;
       const exTx = await db.ref('pickups/' + exchangeId).transaction(current => {
         // Firebase may first call this with null (value not cached yet); returning
         // it unchanged makes Firebase retry with the real server value.
         if (current === null) return current;
         if (current.sold === true || current.status !== 'pickup') return;   // abort
+        // Save the exact state that the committed transaction is replacing.
+        freshExchangePreviousState = captureExchangePreviousState(current);
 
         return Object.assign({}, current, {
           sold: true,
@@ -10478,7 +10902,9 @@ async function processAdminReturn({ pickupId, date, type, amount, exchangeId }) 
           exchangeForOrderId: pickup.orderId || pickupId,
           salesBy: 'admin',
           salesByName: 'Admin',
-          commission: 0,
+          // Top-level commission is the pickup ledger amount. The sale event
+          // itself remains ₹0 through getItemCommission()/saleHistory.
+          commission: getPickupCommission(current, Number(current.value) || 0),
           grossProfit: 0,
           finalNetProfit: 0,
           profit: 0,
@@ -10487,16 +10913,22 @@ async function processAdminReturn({ pickupId, date, type, amount, exchangeId }) 
           returned: false,
           returnId: null,
           returnDate: null,
-          saleHistory: exSaleHistory
+          saleHistory: (Array.isArray(current.saleHistory) ? current.saleHistory : []).concat([exchangeSaleEvent])
         });
       });
 
       const exAfter = exTx.snapshot ? exTx.snapshot.val() : null;
       if (!exTx.committed || !exAfter || exAfter.exchangeForReturnId !== returnId) {
+        await db.ref('pickups/' + pickupId).transaction(current => {
+          if (!current || current.returnProcessingId !== returnId) return current;
+          const next = { ...current }; delete next.returnProcessingId; return next;
+        });
+        originalPickupClaimed = false;
         showToast('Exchange phone was just sold by another session. Please choose a different phone.', 'error');
-        return;   // nothing has been written yet
+        return;   // nothing else has been written
       }
       exchangeClaimed = true;
+      record.exchangePreviousState = freshExchangePreviousState || record.exchangePreviousState;
     }
 
     await db.ref('returns/' + returnId).set(record);
@@ -10509,6 +10941,7 @@ async function processAdminReturn({ pickupId, date, type, amount, exchangeId }) 
       [`pickups/${pickupId}/returned`]: true,
       [`pickups/${pickupId}/returnDate`]: date,
       [`pickups/${pickupId}/returnId`]: returnId,
+      [`pickups/${pickupId}/returnProcessingId`]: null,
       [`pickups/${pickupId}/lastSalePrice`]: originalSalePrice,
       [`pickups/${pickupId}/lastSaleDate`]: pickup.saleDate || '',
       [`pickups/${pickupId}/lastSaleTimestamp`]: pickup.saleTimestamp || '',
@@ -10522,7 +10955,9 @@ async function processAdminReturn({ pickupId, date, type, amount, exchangeId }) 
       [`pickups/${pickupId}/grossProfit`]: null,
       [`pickups/${pickupId}/finalNetProfit`]: null,
       [`pickups/${pickupId}/profit`]: null,
-      [`pickups/${pickupId}/commission`]: null,
+      // Commission belongs to the pickup date and remains part of the phone's
+      // inventory cost even after the sale is returned.
+      [`pickups/${pickupId}/commission`]: originalPickupCommission,
       [`pickups/${pickupId}/saleHistory`]: saleHistory.length ? saleHistory : null,
       [`pickups/${pickupId}/returnHistory`]: returnHistory.length ? returnHistory : null
     };
@@ -10532,12 +10967,16 @@ async function processAdminReturn({ pickupId, date, type, amount, exchangeId }) 
     mainUpdateDone = true;
 
     // Update live inventory count on the return record
-    const allSnap = await db.ref('pickups').once('value');
-    let count = 0;
-    Object.values(allSnap.val() || {}).forEach(p => {
-      if (p && p.status === 'pickup' && !p.sold) count++;
-    });
-    await db.ref('returns/' + returnId).update({ inventoryCountFlipkart: count });
+    try {
+      const allSnap = await db.ref('pickups').once('value');
+      let count = 0;
+      Object.values(allSnap.val() || {}).forEach(p => {
+        if (p && p.status === 'pickup' && !p.sold) count++;
+      });
+      await db.ref('returns/' + returnId).update({ inventoryCountFlipkart: count });
+    } catch (countErr) {
+      console.warn('Return saved; inventory count snapshot could not be refreshed:', countErr);
+    }
 
     invalidate('pickups', 'returns');
     showToast('✅ Return processed', 'success');
@@ -10573,6 +11012,13 @@ async function processAdminReturn({ pickupId, date, type, amount, exchangeId }) 
         }
         if (returnRecordWritten && returnId) {
           await db.ref('returns/' + returnId).remove();
+        }
+        if (originalPickupClaimed && returnId) {
+          await db.ref('pickups/' + pickupId).transaction(current => {
+            if (!current || current.returnProcessingId !== returnId) return current;
+            const next = { ...current }; delete next.returnProcessingId; return next;
+          });
+          originalPickupClaimed = false;
         }
       } catch (rbErr) {
         console.error('Return rollback failed:', rbErr);
@@ -10648,7 +11094,7 @@ async function loadCommissionPage(force = false) {
     const current = getLatestCommissionForToday();
     renderCommissionCurrentCard(commissionVersionsCache, current);
     renderCommissionSlabEditor(current.brackets);
-    if (!getVal('commissionEffectiveDate')) setVal('commissionEffectiveDate', getLocalYMD());
+    if (!getVal('commissionEffectiveDate')) setVal('commissionEffectiveDate', getTodayIST());
     renderCommissionHistory();
   } catch (e) {
     console.error('Commission page load error:', e);
@@ -10656,7 +11102,7 @@ async function loadCommissionPage(force = false) {
     renderCommissionCurrentCard([], DEFAULT_COMMISSION_CONFIG);
     if (!document.querySelector('#commissionSlabRows tr')) {
       renderCommissionSlabEditor(DEFAULT_COMMISSION_CONFIG.brackets);
-      if (!getVal('commissionEffectiveDate')) setVal('commissionEffectiveDate', getLocalYMD());
+      if (!getVal('commissionEffectiveDate')) setVal('commissionEffectiveDate', getTodayIST());
     }
     showToast('Error loading commission data', 'error');
   }
@@ -10664,7 +11110,7 @@ async function loadCommissionPage(force = false) {
 }
 
 function getLatestCommissionForToday() {
-  return getConfigForDate(commissionVersionsCache, getLocalYMD());
+  return getConfigForDate(commissionVersionsCache, getTodayIST());
 }
 
 function renderCommissionCurrentCard(versions, current) {
@@ -10672,7 +11118,7 @@ function renderCommissionCurrentCard(versions, current) {
   if (!card) return;
 
   const list = sortCommissionVersions(versions || []);
-  const todayYMD = getLocalYMD();
+  const todayYMD = getTodayIST();
   const upcoming = list.filter(v => v.effectiveDate > todayYMD);
 
   const rowsHtml = (current.brackets || []).map(b => {
@@ -10982,6 +11428,10 @@ async function saveCommissionChange(candidate, plan) {
       };
       if (c.returnId) row.returnId = c.returnId;
       if (c.storedOnRecord) row.storedOnRecord = true;
+      if (c.exchangeSale) row.exchangeSale = true;
+      if (c.previousReturnOriginalCommission !== undefined) row.previousReturnOriginalCommission = c.previousReturnOriginalCommission;
+      if (c.newReturnOriginalCommission !== undefined) row.newReturnOriginalCommission = c.newReturnOriginalCommission;
+      if (c.previousOriginalPickupCommission !== undefined) row.previousOriginalPickupCommission = c.previousOriginalPickupCommission;
       return row;
     });
 
@@ -11016,18 +11466,27 @@ async function saveCommissionChange(candidate, plan) {
 
     plan.changes.forEach(c => {
       if (c.recordStatus === 'sold') {
+        // Top-level commission is the pickup ledger amount even for an
+        // exchange hand-out. The sale helper keeps that event at ₹0.
         updates[`pickups/${c.pickupId}/commission`] = c.newCommission;
-        updates[`pickups/${c.pickupId}/grossProfit`] = c.newGrossProfit;
-        updates[`pickups/${c.pickupId}/profit`] = c.newGrossProfit;
-        updates[`pickups/${c.pickupId}/finalNetProfit`] = c.newFinalNetProfit;
-        if (c.newSaleHistory) updates[`pickups/${c.pickupId}/saleHistory`] = c.newSaleHistory;
+        if (!c.exchangeSale) {
+          updates[`pickups/${c.pickupId}/grossProfit`] = c.newGrossProfit;
+          updates[`pickups/${c.pickupId}/profit`] = c.newGrossProfit;
+          updates[`pickups/${c.pickupId}/finalNetProfit`] = c.newFinalNetProfit;
+          if (c.newSaleHistory) updates[`pickups/${c.pickupId}/saleHistory`] = c.newSaleHistory;
+        }
       } else if (c.recordStatus === 'returned') {
+        // The phone can re-enter unsold inventory after a return. Keep the
+        // pickup-level commission in sync for the Sales Manager as well.
+        updates[`pickups/${c.pickupId}/commission`] = c.newCommission;
         if (c.returnId) {
           updates[`returns/${c.returnId}/originalCommission`] = c.newReturnOriginalCommission;
+          updates[`returns/${c.returnId}/originalPickupCommission`] = c.newCommission;
           updates[`returns/${c.returnId}/originalGrossProfit`] = c.newReturnOriginalGrossProfit;
           updates[`returns/${c.returnId}/originalFinalNetProfit`] = c.newReturnOriginalFinalNetProfit;
         }
         if (c.newReturnHistory) updates[`pickups/${c.pickupId}/returnHistory`] = c.newReturnHistory;
+        if (c.newSaleHistory) updates[`pickups/${c.pickupId}/saleHistory`] = c.newSaleHistory;
       }
       else if (c.recordStatus === 'unsold' && c.storedOnRecord) {
         updates[`pickups/${c.pickupId}/commission`] = c.newCommission;
@@ -11088,12 +11547,14 @@ function planCommissionUndo(h, pickups, returns) {
     if (c.recordStatus === 'sold') {
       if (item.sold !== true || !hasStoredCommission(item) || Number(item.commission) !== Number(c.newCommission)) { skipped++; return; }
       updates[`pickups/${c.pickupId}/commission`] = c.previousCommission;
-      updates[`pickups/${c.pickupId}/grossProfit`] = nullable(c.previousGrossProfit);
-      updates[`pickups/${c.pickupId}/profit`] = nullable(c.previousGrossProfit);
-      updates[`pickups/${c.pickupId}/finalNetProfit`] = nullable(c.previousFinalNetProfit);
-      if (Array.isArray(item.saleHistory)) {
+      if (!c.exchangeSale) {
+        updates[`pickups/${c.pickupId}/grossProfit`] = nullable(c.previousGrossProfit);
+        updates[`pickups/${c.pickupId}/profit`] = nullable(c.previousGrossProfit);
+        updates[`pickups/${c.pickupId}/finalNetProfit`] = nullable(c.previousFinalNetProfit);
+      }
+      if (!c.exchangeSale && Array.isArray(item.saleHistory)) {
         updates[`pickups/${c.pickupId}/saleHistory`] = item.saleHistory.map(entry => (entry && entry.status === 'active')
-          ? Object.assign({}, entry, { commission: c.previousCommission, grossProfit: nullable(c.previousGrossProfit), finalNetProfit: nullable(c.previousFinalNetProfit) })
+          ? { ...entry, commission: c.previousCommission, grossProfit: nullable(c.previousGrossProfit), finalNetProfit: nullable(c.previousFinalNetProfit) }
           : entry);
       }
       restored++;
@@ -11102,22 +11563,40 @@ function planCommissionUndo(h, pickups, returns) {
 
     if (c.recordStatus === 'returned') {
       const ret = c.returnId ? (returns || {})[c.returnId] : null;
-      if (!ret || Number(ret.originalCommission) !== Number(c.newCommission)) { skipped++; return; }
-      updates[`returns/${c.returnId}/originalCommission`] = c.previousCommission;
+      if (!ret || !hasStoredCommission(item) || Number(item.commission) !== Number(c.newCommission)) { skipped++; return; }
+      const expectedReturnCommission = c.newReturnOriginalCommission === undefined
+        ? (c.exchangeSale ? 0 : c.newCommission) : c.newReturnOriginalCommission;
+      if (Number(ret.originalCommission || 0) !== Number(expectedReturnCommission)) { skipped++; return; }
+
+      updates[`pickups/${c.pickupId}/commission`] = c.previousCommission;
+      updates[`returns/${c.returnId}/originalCommission`] = c.previousReturnOriginalCommission !== undefined
+        ? c.previousReturnOriginalCommission : (c.exchangeSale ? 0 : c.previousCommission);
+      updates[`returns/${c.returnId}/originalPickupCommission`] = c.previousOriginalPickupCommission !== undefined
+        ? c.previousOriginalPickupCommission : c.previousCommission;
       updates[`returns/${c.returnId}/originalGrossProfit`] = nullable(c.previousGrossProfit);
       updates[`returns/${c.returnId}/originalFinalNetProfit`] = nullable(c.previousFinalNetProfit);
       if (Array.isArray(item.returnHistory)) {
         updates[`pickups/${c.pickupId}/returnHistory`] = item.returnHistory.map(entry => (entry && entry.returnId === c.returnId && entry.status === 'active')
-          ? Object.assign({}, entry, { commissionAtReturn: c.previousCommission, grossProfitAtReturn: nullable(c.previousGrossProfit), finalNetProfitAtReturn: nullable(c.previousFinalNetProfit) })
+          ? { ...entry,
+              commissionAtReturn: c.previousReturnOriginalCommission !== undefined ? c.previousReturnOriginalCommission : (c.exchangeSale ? 0 : c.previousCommission),
+              pickupCommissionAtReturn: c.previousOriginalPickupCommission !== undefined ? c.previousOriginalPickupCommission : c.previousCommission,
+              grossProfitAtReturn: nullable(c.previousGrossProfit),
+              finalNetProfitAtReturn: c.exchangeSale ? 0 : nullable(c.previousFinalNetProfit) }
+          : entry);
+      }
+      if (Array.isArray(item.saleHistory)) {
+        updates[`pickups/${c.pickupId}/saleHistory`] = item.saleHistory.map(entry => (entry && entry.returnedVia === c.returnId && entry.status === 'returned')
+          ? { ...entry,
+              commission: c.exchangeSale ? 0 : c.previousCommission,
+              grossProfit: c.exchangeSale ? 0 : nullable(c.previousGrossProfit),
+              finalNetProfit: c.exchangeSale ? 0 : nullable(c.previousFinalNetProfit) }
           : entry);
       }
       restored++;
       return;
     }
-
     skipped++;
   });
-
   return { updates, restored, skipped };
 }
 
